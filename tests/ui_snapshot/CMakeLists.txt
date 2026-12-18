@@ -1,0 +1,11 @@
+cmake_minimum_required(VERSION 3.16)
+project(ksdr_ui_snapshot C CXX)
+set(CONFIG_LV_BUILD_DEMOS OFF CACHE BOOL "" FORCE)
+set(CONFIG_LV_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(CONFIG_LV_USE_THORVG_INTERNAL OFF CACHE BOOL "" FORCE)
+set(LV_BUILD_CONF_PATH "${CMAKE_CURRENT_SOURCE_DIR}/lv_conf.h" CACHE STRING "" FORCE)
+add_subdirectory(../../managed_components/lvgl__lvgl lvgl)
+add_executable(ksdr_ui_snapshot screenshot.c ../../main/ui.c ../../main/dsp.c
+    ../../managed_components/kevincoooool__ksdiy_p4c5_bsp/myFont_24.c)
+target_include_directories(ksdr_ui_snapshot PRIVATE include ../../main)
+target_link_libraries(ksdr_ui_snapshot PRIVATE lvgl m)

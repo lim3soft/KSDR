@@ -1,0 +1,38 @@
+Digital start, decoder change, analogue persistence and WFM/NFM restoration passed.
+FM grid preview and off-center WFM/NFM tone recovery passed.
+Muted input and 48 kHz resampling checked at all configured rates.
+FFT and generated WFM/NFM/AM/USB/LSB/CW checks passed.
+PCM amplitudes WFM 5678 NFM 9035 AM 1369 USB 4012 LSB 4012 CW 4258
+RF route A/B and synthesizer wake order passed for reported FM frequencies and 436.355 MHz
+RSP1 synthetic 256000 S/s -> 48 kHz WFM amp=24, 1 kHz tone energy 100.00%
+RSP1 synthetic 256000 S/s -> 48 kHz WFM amp=6400, 1 kHz tone energy 100.00%
+RSP1 synthetic 256000 S/s -> 48 kHz NFM amp=24, 1 kHz tone energy 99.99%
+RSP1 synthetic 256000 S/s -> 48 kHz NFM amp=6400, 1 kHz tone energy 99.98%
+RSP1 synthetic 960000 S/s -> 48 kHz WFM amp=24, 1 kHz tone energy 100.00%
+RSP1 synthetic 960000 S/s -> 48 kHz WFM amp=6400, 1 kHz tone energy 100.00%
+RSP1 synthetic 960000 S/s -> 48 kHz NFM amp=24, 1 kHz tone energy 99.99%
+RSP1 synthetic 960000 S/s -> 48 kHz NFM amp=6400, 1 kHz tone energy 99.98%
+RSP1 synthetic 1024000 S/s -> 48 kHz WFM amp=24, 1 kHz tone energy 100.00%
+RSP1 synthetic 1024000 S/s -> 48 kHz WFM amp=6400, 1 kHz tone energy 100.00%
+RSP1 synthetic 1024000 S/s -> 48 kHz NFM amp=24, 1 kHz tone energy 99.99%
+RSP1 synthetic 1024000 S/s -> 48 kHz NFM amp=6400, 1 kHz tone energy 99.98%
+RSP1 synthetic 1536000 S/s -> 48 kHz WFM amp=24, 1 kHz tone energy 100.00%
+RSP1 synthetic 1536000 S/s -> 48 kHz WFM amp=6400, 1 kHz tone energy 100.00%
+RSP1 synthetic 1536000 S/s -> 48 kHz NFM amp=24, 1 kHz tone energy 99.99%
+RSP1 synthetic 1536000 S/s -> 48 kHz NFM amp=6400, 1 kHz tone energy 99.98%
+RSP1 synthetic 2048000 S/s -> 48 kHz WFM amp=24, 1 kHz tone energy 100.00%
+RSP1 synthetic 2048000 S/s -> 48 kHz WFM amp=6400, 1 kHz tone energy 100.00%
+RSP1 synthetic 2048000 S/s -> 48 kHz NFM amp=24, 1 kHz tone energy 99.99%
+RSP1 synthetic 2048000 S/s -> 48 kHz NFM amp=6400, 1 kHz tone energy 99.98%
+RSP1 synthetic 2400000 S/s -> 48 kHz WFM amp=24, 1 kHz tone energy 100.00%
+RSP1 synthetic 2400000 S/s -> 48 kHz WFM amp=6400, 1 kHz tone energy 100.00%
+RSP1 synthetic 2400000 S/s -> 48 kHz NFM amp=24, 1 kHz tone energy 99.99%
+RSP1 synthetic 2400000 S/s -> 48 kHz NFM amp=6400, 1 kHz tone energy 99.98%
+Portal JS parsed and mocked login selected a 41-byte stream header.
+Generated LoRa chirp, timing offset and CW rejection checks passed.
+APRS AFSK, NRZI, bit stuffing, AX.25 addresses and FCS checks passed.
+DSDDstar::reset_header_strings
+DSDDecoder::resetFrameSync: symbol 0 (0)
+PhaseLock::configure: freq: 0.100000 bandwidth: 0.003000 minsignal: 0.250000, m_lock_delay: 333
+NAC 0x293   |   DUID 0x5
+Validated NIDs: 9

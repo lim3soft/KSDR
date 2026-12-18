@@ -1,0 +1,31 @@
+name: Publish KSDR 0.5.9-voice
+on:
+  push:
+    tags: ['v0.5.9-voice']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  release:
+    if: github.repository == 'lim3soft/KSDR' && github.ref == 'refs/tags/v0.5.9-voice'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify release files
+        working-directory: release/0.5.9-voice
+        run: |
+          sha256sum -c SHA256SUMS
+          unzip -p KSDR-0.5.9-voice-standalone.zip ksdr.bin | cmp ksdr.bin -
+      - name: Publish verified firmware
+        working-directory: release/0.5.9-voice
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create v0.5.9-voice --verify-tag --title 'KSDR 0.5.9-voice' \
+            --notes-file RELEASE.md --latest ksdr.bin KSDR-0.5.9-voice-standalone.zip \
+            SHA256SUMS BUILD.md test.log MBELIB-COPYRIGHT.txt MBELIB-NOTICE.md

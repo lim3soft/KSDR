@@ -1,0 +1,10 @@
+cmake_minimum_required(VERSION 3.16)
+include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+idf_build_set_property(MINIMAL_BUILD ON)
+# esp_wifi_remote 1.6.1 expects the major.minor selector in its Kconfig filename.
+set(ENV{ESP_IDF_VERSION} "5.5")
+set(PROJECT_VER "0.5.9")
+if(KSDR_MBELIB_DIR)
+    string(APPEND PROJECT_VER "-voice")
+endif()
+project(ksdr)

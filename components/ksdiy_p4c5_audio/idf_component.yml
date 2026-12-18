@@ -1,0 +1,10 @@
+version: "1.0.0"
+description: "KSDIY P4C5 Audio Codec — ES7210 ADC + ES8311 DAC + I2S TDM"
+license: "Apache-2.0"
+url: "https://github.com/kevincoooool/ESP32P4_KSDIY"
+repository: "https://github.com/kevincoooool/ESP32P4_KSDIY.git"
+repository_info:
+  path: "P4_C5_4.3_Firmware/components_audio/ksdiy_p4c5_audio"
+dependencies:
+  idf: ">=5.0"
+  espressif/esp_codec_dev: "^1.3.1"

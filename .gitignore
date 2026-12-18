@@ -1,0 +1,15 @@
+/build/
+/managed_components/
+/sdkconfig
+/sdkconfig.old
+
+/build-v020/
+/sdkconfig.v020.old
+
+/build-*/
+/managed_components
+*.cu8
+*.mp4
+*.wav
+*.pem
+*.key

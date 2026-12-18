@@ -1,0 +1,6298 @@
+/*
+ * esp_rtl_sdr — streaming implementation (v0.7)
+ *
+ * Clean-room USB Host client: multi-URB bulk IQ, dual-core delivery ring,
+ * measured EP0 tables, continuous rates, need/health/passport. Not a librtlsdr port.
+ *
+ * Core 0: USB host lib + client/owner (events, EP0, URB submit/resubmit)
+ * Core 1: IQ delivery task posts EVT_IQ_BLOCK (keep callback light!)
+ * App should run demod/play at high prio on core 1 and graphics at low prio.
+ */
+
+#include "esp_rtl_sdr.h"
+
+#include <cmath>
+#include <cstddef>
+#include <cstdio>
+#include <atomic>
+#include <cstring>
+#include <iterator>
+#include <new>
+
+#include "esp_attr.h"
+#include "esp_check.h"
+#include "esp_heap_caps.h"
+#include "esp_idf_version.h"
+#include "esp_log.h"
+#include "esp_system.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "usb/usb_host.h"
+
+#include "rtl_profile.hpp"
+#include "rsp1.hpp"
+#include "transfers_blog_v3.hpp"
+#include "transfers_blog_v4.hpp"
+#include "measured_gain_bias_v4.hpp"
+#include "measured_v4l_frontend.hpp"
+#include "measured_tuner_bandwidth.hpp"
+#include "gain_r820t2.hpp"
+#include "r820t2_band.hpp"
+#include "rtl_usb_guard.hpp"
+#include "reentrancy.hpp"
+#include "resampler_ratio.hpp"
+#include "rtl_multi.hpp"
+
+static const char *TAG = "esp_rtl_sdr";
+
+#define RTL_LOGI(h, fmt, ...)                                                                      \
+    ESP_LOGI(TAG, "[%s] " fmt, (h) != nullptr ? (h)->log_id : "RTL?", ##__VA_ARGS__)
+#define RTL_LOGW(h, fmt, ...)                                                                      \
+    ESP_LOGW(TAG, "[%s] " fmt, (h) != nullptr ? (h)->log_id : "RTL?", ##__VA_ARGS__)
+#define RTL_LOGE(h, fmt, ...)                                                                      \
+    ESP_LOGE(TAG, "[%s] " fmt, (h) != nullptr ? (h)->log_id : "RTL?", ##__VA_ARGS__)
+#define RTL_LOGD(h, fmt, ...)                                      \
+    ESP_LOGD(TAG, "[%s] " fmt, (h) != nullptr ? (h)->log_id : "RTL?", ##__VA_ARGS__)
+
+static constexpr uint32_t kHandleMagic = 0x52345634u;
+static constexpr TickType_t kQueryLockTicks = pdMS_TO_TICKS(50);
+static constexpr TickType_t kApiLockTicks = portMAX_DELAY;
+static constexpr TickType_t kUninstallLockTicks = pdMS_TO_TICKS(2000);
+static constexpr size_t kCtrlXferBytes = 64 + sizeof(usb_setup_packet_t);
+/* Named runtime constants — see docs/RUNTIME_CONSTANTS.md (not Kconfig yet). */
+static constexpr size_t kRingDepth = 6;       /* IQ free/filled queue depth */
+static constexpr int kUsbCore = 0;            /* default USB owner core (P4) */
+static constexpr int kDeliveryCore = 1;       /* IQ event delivery core */
+static constexpr UBaseType_t kUsbPrio = 20;
+static constexpr UBaseType_t kClientPrio = 19;
+/* Delivery only posts IQ; app audio task should be >= this and graphics much lower. */
+static constexpr UBaseType_t kDeliveryPrio = 18;
+static constexpr size_t kProbeQueueDepth = 8;
+
+static constexpr uint16_t kVid = ESP_RTL_SDR_USB_VID;
+static constexpr uint16_t kPid = ESP_RTL_SDR_USB_PID;
+
+/* -------------------------------------------------------------------------- */
+/* USB enumeration fault guard                                                */
+/* -------------------------------------------------------------------------- */
+/*
+ * Some 0bda:2838 sticks — observed on an RTL-SDR Blog "V3c" unit that reports
+ * the bare factory "RTL2838UHIDIR" descriptor instead of Blog-branded
+ * strings — can STALL EP0 during ESP-IDF's OWN enumeration (enum.c), before
+ * this component's client_event_cb ever receives NEW_DEV. That STALL has
+ * been observed to trip stock ESP-IDF 5.5.4 usb_host's internal
+ * "assert(dev_obj->dynamic.num_ctrl_xfers_inflight == 0)" in usbh_dev_close,
+ * which aborts the whole chip. This driver cannot catch or repair that abort
+ * (it happens entirely inside ESP-IDF, before our code runs) — the only
+ * available mitigation is to stop retrying usb_host_install after a handful
+ * of consecutive enumeration-time panics, so an incompatible stick degrades
+ * to "USB disabled this session" instead of an infinite reboot loop.
+ *
+ * RTC_NOINIT_ATTR survives any reset (including the panic/abort above) but
+ * is re-initialized (undefined contents) after a real power-on, so kMagic
+ * doubles as a "was this ever initialized since power-on" guard.
+ */
+static constexpr uint32_t kUsbFaultGuardMagic = 0x46475542u; /* "FGUB" */
+static constexpr uint32_t kUsbFaultGuardPanicThreshold = 3;
+
+struct UsbFaultGuardState {
+    uint32_t magic;
+    uint32_t panic_count;
+    /* Set just before usb_host_install(); cleared once we know enumeration
+     * of at least one device succeeded (NEW_DEV delivered) or the
+     * post-install settle window elapsed with nothing attached. Read at the
+     * next boot — see usb_fault_guard_boot_check(). */
+    bool pending_risk;
+};
+
+/* Only magic/panic_count/pending_risk may live in RTC_NOINIT. esp_timer
+ * handles and this-boot flags are process-lifetime state: retaining a timer
+ * handle across reboot made fault_guard_reset() call esp_timer_stop/delete
+ * on a stale pointer (MTVAL ~0xe127....), which is the recurring first-boot
+ * Load access fault after clearing the fault guard once. */
+RTC_NOINIT_ATTR static UsbFaultGuardState s_usb_fault_guard;
+static_assert(sizeof(UsbFaultGuardState) == 12,
+              "fault guard RTC payload is magic+panic_count+pending_risk");
+
+static bool s_usb_fault_guard_safe_mode_this_boot = false;
+static esp_timer_handle_t s_usb_fault_guard_timer = nullptr;
+
+static void usb_fault_guard_disarm(void)
+{
+    __atomic_store_n(&s_usb_fault_guard.pending_risk, false, __ATOMIC_RELEASE);
+    esp_timer_handle_t timer =
+        __atomic_exchange_n(&s_usb_fault_guard_timer, nullptr, __ATOMIC_ACQ_REL);
+    if (timer != nullptr) {
+        esp_timer_stop(timer);
+        esp_timer_delete(timer);
+    }
+}
+
+static void usb_fault_guard_timer_cb(void *)
+{
+    /* Settle window elapsed without a crash (device attached slowly, or
+     * nothing is attached at all) — this boot is no longer "at risk". */
+    usb_fault_guard_disarm();
+}
+
+/** Arm the guard just before the risky usb_host_install()/enumeration window. */
+static void usb_fault_guard_arm(void)
+{
+    __atomic_store_n(&s_usb_fault_guard.pending_risk, true, __ATOMIC_RELEASE);
+    const esp_timer_create_args_t args = {
+        .callback = usb_fault_guard_timer_cb,
+        .arg = nullptr,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "rtl_usb_fguard",
+        .skip_unhandled_events = false,
+    };
+    esp_timer_handle_t timer = nullptr;
+    if (esp_timer_create(&args, &timer) == ESP_OK) {
+        __atomic_store_n(&s_usb_fault_guard_timer, timer, __ATOMIC_RELEASE);
+        /* Observed panics land ~3.3-3.4 s after usb_host_install(); 8 s is a
+         * generous margin for a slow-enumerating device before we stop
+         * treating "no crash yet" as still-at-risk. */
+        esp_timer_start_once(timer, 8000000);
+    }
+}
+
+/**
+ * Call once near the top of esp_rtl_sdr_install(). Returns true if the guard
+ * is latched and install() should skip usb_host_install for this boot.
+ */
+static bool usb_fault_guard_boot_check(void)
+{
+    /* Timer handles live in BSS and are already null after reboot; never
+     * esp_timer_delete a value recovered from RTC. */
+    s_usb_fault_guard_timer = nullptr;
+    s_usb_fault_guard_safe_mode_this_boot = false;
+
+    if (s_usb_fault_guard.magic != kUsbFaultGuardMagic) {
+        /* First install() since power-on (RTC memory contents undefined). */
+        s_usb_fault_guard.magic = kUsbFaultGuardMagic;
+        s_usb_fault_guard.panic_count = 0;
+        s_usb_fault_guard.pending_risk = false;
+    } else if (s_usb_fault_guard.pending_risk) {
+        /* Last boot crashed (or is otherwise gone) while we were still in
+         * the risky enumeration window. Only count it if the crash was a
+         * genuine panic/abort — a normal power-cycle mid-stream doesn't. */
+        if (esp_reset_reason() == ESP_RST_PANIC) {
+            s_usb_fault_guard.panic_count++;
+        } else {
+            s_usb_fault_guard.panic_count = 0;
+        }
+    } else if (s_usb_fault_guard.panic_count < kUsbFaultGuardPanicThreshold) {
+        /* Previous boot's risky window closed cleanly (or none happened). */
+        s_usb_fault_guard.panic_count = 0;
+    }
+    s_usb_fault_guard.pending_risk = false;
+    return s_usb_fault_guard.panic_count >= kUsbFaultGuardPanicThreshold;
+}
+
+bool esp_rtl_sdr_usb_safe_mode_active(void)
+{
+    return s_usb_fault_guard_safe_mode_this_boot;
+}
+
+esp_err_t esp_rtl_sdr_usb_fault_guard_reset(void)
+{
+    s_usb_fault_guard.magic = kUsbFaultGuardMagic;
+    s_usb_fault_guard.panic_count = 0;
+    s_usb_fault_guard.pending_risk = false;
+    s_usb_fault_guard_safe_mode_this_boot = false;
+    usb_fault_guard_disarm();
+    return ESP_OK;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Shared USB host session (refcount + exclusive address claims)              */
+/* -------------------------------------------------------------------------- */
+
+struct UsbSession {
+    SemaphoreHandle_t lock = nullptr;
+    int refcount = 0;
+    bool host_installed = false;
+    bool external_host = false; /* app called usb_host_install */
+    volatile bool bringing_up = false;
+    volatile bool host_task_run = false;
+    TaskHandle_t host_task = nullptr;
+    TaskHandle_t host_join_waiter = nullptr;
+    RtlClaimTable claims{};
+    bool slot_used[ESP_RTL_SDR_MAX_DEVICES]{};
+    uint32_t new_dev_events = 0;
+    uint32_t gone_events = 0;
+    uint32_t claim_conflicts = 0;
+    rtl_usb::EnumRetry enum_retry{};   /* failed-enumeration recovery, session-wide */
+    TickType_t enum_last_scan = 0;     /* when the bus was last examined for a missing device */
+};
+
+static UsbSession s_usb_session;
+
+static bool session_lock(void)
+{
+    if (s_usb_session.lock == nullptr) {
+        s_usb_session.lock = xSemaphoreCreateMutex();
+        if (s_usb_session.lock == nullptr) {
+            return false;
+        }
+    }
+    return xSemaphoreTake(s_usb_session.lock, portMAX_DELAY) == pdTRUE;
+}
+
+static void session_unlock(void)
+{
+    if (s_usb_session.lock != nullptr) {
+        xSemaphoreGive(s_usb_session.lock);
+    }
+}
+
+static void session_fill_hub_stats(esp_rtl_sdr_hub_stats_t *out)
+{
+    esp_rtl_sdr_hub_stats_default(out);
+    if (!session_lock()) {
+        return;
+    }
+    out->session_refcount = static_cast<uint32_t>(s_usb_session.refcount);
+    out->claimed_rtl_count = static_cast<uint32_t>(rtl_claim_count(&s_usb_session.claims));
+    out->new_dev_events = s_usb_session.new_dev_events;
+    out->gone_events = s_usb_session.gone_events;
+    out->claim_conflicts = s_usb_session.claim_conflicts;
+    out->host_installed = s_usb_session.host_installed || s_usb_session.external_host;
+    session_unlock();
+}
+
+static int session_alloc_slot(void)
+{
+    return rtl_logical_alloc(s_usb_session.slot_used);
+}
+
+static void session_free_slot(int slot)
+{
+    rtl_logical_free(s_usb_session.slot_used, slot);
+    rtl_claim_release_owner(&s_usb_session.claims, static_cast<uint8_t>(slot));
+}
+
+/** Extra high-band steps when passport recommended_only == false. */
+static const uint32_t kPassportExtraRates[] = {
+    1200000u, 1536000u, 2000000u, 2800000u,
+};
+
+struct DeviceCandidate {
+    uint8_t addr = 0;
+    uint8_t parent_addr = 0;
+    uint8_t hub_port = 0;
+    esp_rtl_sdr_device_info_t info{};
+    RtlProfileId profile = RtlProfileId::Unknown;
+    bool valid = false;
+};
+
+struct IqSlot {
+    uint8_t *data = nullptr;
+    size_t capacity = 0;
+    size_t bytes = 0;
+    uint32_t sequence = 0;
+    uint32_t frequency_hz = 0;
+    uint32_t sample_rate_sps = 0;
+    int64_t host_timestamp_us = 0;
+    uint8_t device_id = 0;
+    int gain_tenth_db = 0;
+    uint32_t bandwidth_hz = 0;
+    uint32_t flags = 0;
+};
+
+struct esp_rtl_sdr_handle {
+    uint32_t magic = 0;
+    SemaphoreHandle_t lock = nullptr;
+    esp_rtl_sdr_config_t cfg{};
+    esp_rtl_sdr_device_info_t info{};
+    RtlProfileId profile = RtlProfileId::Unknown;
+    uint32_t device_caps = 0;
+    esp_rtl_sdr_metrics_t metrics{};
+    esp_rtl_sdr_state_t state = ESP_RTL_SDR_STATE_UNINSTALLED;
+    esp_err_t last_error = ESP_OK;
+    uint32_t frequency_hz = 0;
+    uint32_t sample_rate_sps = 0;
+    uint32_t stream_start_ms = 0;
+    uint32_t in_callback_depth = 0;
+    /** Task currently inside emit_after_unlock; null if depth == 0. */
+    TaskHandle_t callback_task = nullptr;
+    bool destroying = false;
+
+    bool owns_host = false;
+    bool host_installed = false;
+    bool client_registered = false;
+    usb_host_client_handle_t client = nullptr;
+    usb_device_handle_t dev = nullptr;
+    bool iface_claimed = false;
+    QueueHandle_t probe_q = nullptr;
+    volatile bool device_gone = false; /* set by DEV_GONE; cleared only after the device is closed */
+    TaskHandle_t host_task = nullptr;
+    TaskHandle_t client_task = nullptr;
+    TaskHandle_t delivery_task = nullptr;
+    /** Set during uninstall; worker tasks notify this task before vTaskDelete. */
+    TaskHandle_t join_waiter = nullptr;
+    uint8_t worker_task_count = 0;
+    volatile bool tasks_run = false;
+
+    SemaphoreHandle_t ctrl_sem = nullptr;
+    SemaphoreHandle_t ctrl_mutex = nullptr;
+    usb_transfer_t *ctrl_xfer = nullptr;
+    esp_err_t ctrl_status = ESP_OK;
+    bool ctrl_stall = false;
+    uint16_t ctrl_data_len = 0; /* bytes the device returned in the data stage of the last control transfer */
+    uint32_t last_pll_if_hz = 0; /* PLL IF used by the last run_tune */
+    uint32_t last_lo_hz = 0;     /* LO the last run_tune programmed (ppm-corrected tuner frequency + IF); band rows key on it */
+    /** ctrl_xfer submitted and its callback not yet run. usb_host_device_close()
+     *  asserts (usbh num_ctrl_xfers_inflight == 0) while this is true. */
+    std::atomic<bool> ctrl_inflight{false};
+    /** Device handles whose close was skipped because a control transfer never
+     *  finished. ESP-IDF keeps a gone device alive while it is still open, so
+     *  dropping the handle would leak the device and can block later hotplug;
+     *  the client task retries these once the control path is idle. Only the
+     *  client task (or install/uninstall with it stopped) touches this list. */
+    static constexpr size_t kMaxDeferredClose = 4;
+    usb_device_handle_t deferred_close[kMaxDeferredClose]{};
+
+    usb_transfer_t **bulk = nullptr;
+    uint32_t bulk_num = 0;
+    uint32_t bulk_len = 0;
+    volatile bool streaming = false;
+    /** Live bulk URBs currently submitted (not yet completed without resubmit).
+     * Free-pool gate: free_bulk_pool / stop / reset refuse while >0.
+     * Relies on aligned 32-bit loads plus USB callback serialization
+     * (bulk_cb vs stop/reset under handle lock / streaming=false). */
+    volatile uint32_t live_urbs = 0;
+    /** When true, bulk_cb must not resubmit (stop or retune drain). */
+    volatile bool pause_resubmit = false;
+    /** Set by bulk_cb when a resubmit fails, meaning the bulk IN endpoint has
+     * been halted by a transfer error. Cleared by the delivery task once the
+     * endpoint is cleared and the URBs are back in flight. */
+    volatile bool ep_stall_recover = false;
+    volatile uint32_t ep_recoveries = 0;
+    /** ep_recoveries value when data last arrived; used to give up if
+     * recovery keeps failing rather than looping forever. */
+    volatile uint32_t ep_recoveries_at_data = 0;
+    SemaphoreHandle_t bulk_done_sem = nullptr;
+
+    IqSlot ring[kRingDepth]{};
+    QueueHandle_t free_q = nullptr;
+    QueueHandle_t filled_q = nullptr;
+    uint32_t iq_sequence = 0;
+
+    /** LO request; applied after bulk drain (never EP0 mid-bulk). 0 = none. */
+    volatile uint32_t pending_retune_hz = 0;
+    /** True while apply_pending_retune() runs (delivery or app task). */
+    volatile bool retune_busy = false;
+    /**
+     * Sideband EP0 (gain/bias) queued for delivery task — keeps app/HTTP
+     * responsive. Applied in one bulk-pause window (never concurrent with retune).
+     */
+    volatile bool pending_gain = false;
+    volatile int pending_gain_tenth = 0;
+    volatile bool pending_gain_mode = false;
+    volatile esp_rtl_sdr_gain_mode_t pending_gain_mode_val = ESP_RTL_SDR_GAIN_MODE_MANUAL;
+    volatile bool pending_bias = false;
+    volatile bool pending_bias_enable = false;
+    volatile bool pending_rtl_agc = false;
+    volatile bool pending_rtl_agc_enable = false;
+    volatile bool pending_bandwidth = false;
+    std::atomic<bool> ep0_sideband_busy{false}; /* shared retune/sideband EP0 window */
+
+    /** Preferred LO/rate for desktop-shaped set_* APIs and start_hz(). */
+    uint32_t preferred_frequency_hz = ESP_RTL_SDR_PRESET_KZEL_HZ;
+    uint32_t preferred_sample_rate_sps = ESP_RTL_SDR_RATE_960K;
+
+    /** Software LO correction (ppm). Applied at tune time only. */
+    int32_t freq_correction_ppm = 0;
+
+    /** Multi-device: candidates from last refresh; selection preferences. */
+    DeviceCandidate candidates[ESP_RTL_SDR_MAX_DEVICES]{};
+    bool rsp_legacy = false;
+    rsp1::Converter rsp_converter{};
+    unsigned rsp_warmup = 0;
+    std::atomic<unsigned> rsp_gaps{0};
+    uint8_t rsp_addr = 0;
+    esp_rtl_sdr_device_info_t rsp_info{};
+    size_t candidate_count = 0;
+    size_t preferred_device_index = ESP_RTL_SDR_BIND_ANY;
+    char preferred_serial[32]{};
+    uint8_t open_addr = 0;
+    uint8_t logical_index = 0xFF;
+    uint8_t usb_parent_addr = 0;
+    uint8_t usb_hub_port = 0;
+    uint8_t enum_index = 0;
+    char log_id[12]{"RTL?"};
+
+    uint32_t usb_xfer_count = 0;
+    uint32_t usb_xfer_errors = 0;
+    uint32_t usb_timeouts = 0;
+    uint32_t queue_high_water = 0;
+    int64_t last_xfer_timestamp_us = 0;
+
+    /** Last rate passport from probe_rates (for NEED_MAX_STABLE). */
+    esp_rtl_sdr_rate_passport_t passport{};
+    bool passport_valid = false;
+
+    /** Health emission throttle (delivery task). */
+    uint32_t health_emit_blocks = 0;
+    esp_rtl_sdr_health_t last_emitted_health = ESP_RTL_SDR_HEALTH_UNKNOWN;
+
+    /** Phase 3 preferences (not applied until CAP_GAIN / CAP_BIAS_TEE). */
+    esp_rtl_sdr_gain_mode_t gain_mode = ESP_RTL_SDR_GAIN_MODE_AUTO;
+    int gain_tenth_db = 0;
+    bool bias_tee_want = false;
+    bool rtl_agc_want = false;
+    bool tuner_auto_applied = false; /* true after AUTO trio actually written */
+    uint32_t bandwidth_requested_hz = 0;
+    /** V4L: RF in [hf_direct_min_hz, 28.8 MHz) skips the upconverter. 0 = off. */
+    uint32_t hf_direct_min_hz = 0;
+    MeasuredTunerBandwidthPlan bandwidth_applied{};
+    uint32_t bandwidth_applied_rf_hz = 0;
+    bool bandwidth_applied_valid = false;
+    uint8_t tuner_reg05_low_bits = 0x03;
+    uint8_t tuner_reg07 = 0x75;
+    MeasuredV4FrontendPlan frontend_applied{};
+    bool frontend_applied_valid = false;
+
+    /** Sync-read pull ring (CU8 bytes). Filled by delivery task. */
+    uint8_t *pull_buf = nullptr;
+    /* Last value written to each tuner register, and whether it is known.
+     *
+     * A hot retune rewrites the whole 22-record tune template, and each
+     * record costs ~6.85 ms: ~3 ms of USB control overhead plus ~3.85 ms
+     * of RTL2832U I2C repeater transaction. Most of those writes are
+     * constant setup that is identical on every hop.
+     *
+     * Skipping a write whose value is already in the register is safe and
+     * order-preserving: a register written 0x2a then 0x22 then 0x2a still
+     * gets all three writes, because each differs from the one before.
+     * Only exact repeats are dropped. */
+    uint8_t tuner_reg_val[32] = {0};
+    uint32_t tuner_reg_known = 0;   /* bitmask over tuner_reg_val */
+    size_t pull_cap = 0;
+    /* Single-producer / single-consumer ring.
+     *
+     * pull_w is written ONLY by the USB completion callback, pull_r ONLY by
+     * esp_rtl_sdr_read(). Occupancy is derived from the pair, so neither
+     * side writes the other's index and no mutex is needed on either path.
+     * One slot is left empty so full and empty are distinguishable without
+     * a shared count - that count was the field that forced the lock. */
+    std::atomic<size_t> pull_r{0};
+    std::atomic<size_t> pull_w{0};
+    SemaphoreHandle_t pull_mux = nullptr;
+    SemaphoreHandle_t pull_sem = nullptr;
+};
+
+static void destroy_install_sync_objects(esp_rtl_sdr_handle *h)
+{
+    if (h->ctrl_sem != nullptr) {
+        vSemaphoreDelete(h->ctrl_sem);
+        h->ctrl_sem = nullptr;
+    }
+    if (h->ctrl_mutex != nullptr) {
+        vSemaphoreDelete(h->ctrl_mutex);
+        h->ctrl_mutex = nullptr;
+    }
+    if (h->bulk_done_sem != nullptr) {
+        vSemaphoreDelete(h->bulk_done_sem);
+        h->bulk_done_sem = nullptr;
+    }
+    if (h->lock != nullptr) {
+        vSemaphoreDelete(h->lock);
+        h->lock = nullptr;
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/* RAII lock                                                                  */
+/* -------------------------------------------------------------------------- */
+
+class HandleLock {
+public:
+    explicit HandleLock(esp_rtl_sdr_handle *h, TickType_t ticks = kApiLockTicks) : h_(h)
+    {
+        if (h_ == nullptr || h_->magic != kHandleMagic || h_->lock == nullptr) {
+            h_ = nullptr;
+            return;
+        }
+        if (xSemaphoreTake(h_->lock, ticks) != pdTRUE) {
+            h_ = nullptr;
+            timed_out_ = true;
+            return;
+        }
+        owned_ = true;
+    }
+    ~HandleLock() { release(); }
+    HandleLock(const HandleLock &) = delete;
+    HandleLock &operator=(const HandleLock &) = delete;
+    bool ok() const { return owned_ && h_ != nullptr; }
+    bool timed_out() const { return timed_out_; }
+    void release()
+    {
+        if (owned_ && h_ != nullptr && h_->lock != nullptr) {
+            xSemaphoreGive(h_->lock);
+        }
+        owned_ = false;
+        h_ = nullptr;
+    }
+
+private:
+    esp_rtl_sdr_handle *h_ = nullptr;
+    bool owned_ = false;
+    bool timed_out_ = false;
+};
+
+static bool handle_live(const esp_rtl_sdr_handle *h)
+{
+    return h != nullptr && h->magic == kHandleMagic && h->lock != nullptr;
+}
+
+static bool handle_ok(const esp_rtl_sdr_handle *h)
+{
+    return handle_live(h) && !h->destroying;
+}
+
+static void set_error_unlocked(esp_rtl_sdr_handle *h, esp_err_t err)
+{
+    if (h != nullptr) {
+        h->last_error = err;
+        h->metrics.last_error = static_cast<uint32_t>(err);
+    }
+}
+
+static esp_err_t check_not_reentrant(const esp_rtl_sdr_handle *h)
+{
+    if (h == nullptr) {
+        return ESP_OK;
+    }
+    const uint32_t depth = __atomic_load_n(&h->in_callback_depth, __ATOMIC_SEQ_CST);
+    const TaskHandle_t cb = __atomic_load_n(&h->callback_task, __ATOMIC_SEQ_CST);
+    if (esp_rtl_sdr_caller_is_event_callback(depth, cb, xTaskGetCurrentTaskHandle())) {
+        return ESP_RTL_SDR_ERR_REENTRANT;
+    }
+    return ESP_OK;
+}
+
+static uint32_t now_ms(void)
+{
+    return static_cast<uint32_t>(xTaskGetTickCount() * portTICK_PERIOD_MS);
+}
+
+
+/**
+ * Invoke app callback without holding the API mutex.
+ * Depth + callback_task are atomic so another task can call setters while
+ * we emit; only the callback task itself is ERR_REENTRANT.
+ */
+static void emit_after_unlock(esp_rtl_sdr_handle *h,
+                              esp_rtl_sdr_event_t ev,
+                              const void *payload,
+                              esp_rtl_sdr_event_cb_t cb,
+                              void *ctx)
+{
+    if (cb == nullptr || h == nullptr) {
+        return;
+    }
+    const TaskHandle_t self = xTaskGetCurrentTaskHandle();
+    if (handle_live(h)) {
+        __atomic_store_n(&h->callback_task, self, __ATOMIC_SEQ_CST);
+        __atomic_add_fetch(&h->in_callback_depth, 1u, __ATOMIC_SEQ_CST);
+    }
+    cb(ev, payload, ctx);
+    if (handle_live(h)) {
+        const uint32_t d = __atomic_sub_fetch(&h->in_callback_depth, 1u, __ATOMIC_SEQ_CST);
+        if (d == 0) {
+            __atomic_store_n(&h->callback_task, static_cast<TaskHandle_t>(nullptr),
+                             __ATOMIC_SEQ_CST);
+        }
+    }
+}
+
+static void worker_task_exit(esp_rtl_sdr_handle *h)
+{
+    if (h != nullptr && h->join_waiter != nullptr) {
+        xTaskNotifyGive(h->join_waiter);
+    }
+    vTaskDelete(nullptr);
+}
+
+/* Pure policy (version, rates, config validate) lives in esp_rtl_sdr_policy.cpp */
+
+static esp_err_t resolve_stream_frequency(const esp_rtl_sdr_stream_config_t *stream,
+                                          uint32_t *out_hz)
+{
+    switch (stream->preset) {
+    case ESP_RTL_SDR_PRESET_KZEL_96_1:
+        *out_hz = ESP_RTL_SDR_PRESET_KZEL_HZ;
+        return ESP_OK;
+    case ESP_RTL_SDR_PRESET_NOAA_162_4:
+        *out_hz = ESP_RTL_SDR_PRESET_NOAA_HZ;
+        return ESP_OK;
+    case ESP_RTL_SDR_PRESET_CUSTOM_HZ:
+        if (!esp_rtl_sdr_normalize_frequency(stream->frequency_hz, out_hz)) {
+            return ESP_RTL_SDR_ERR_BAD_FREQ;
+        }
+        return ESP_OK;
+    default:
+        return ESP_ERR_INVALID_ARG;
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Clean-room PLL pack (measured Tab5 path)                                   */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Apply software ppm on the *tuner* LO (after HF upconverter map).
+ * Clamps to programmable R828D range (above HF LO floor when offset applied).
+ */
+static uint32_t apply_freq_correction_hz(uint32_t tuner_hz, int32_t ppm)
+{
+    if (ppm == 0) {
+        return tuner_hz;
+    }
+    const int64_t adj = (static_cast<int64_t>(tuner_hz) * ppm) / 1000000LL;
+    int64_t out = static_cast<int64_t>(tuner_hz) + adj;
+    /* Tuner never programs below ~24 MHz native; HF path already added 28.8 MHz. */
+    constexpr int64_t kTunerMin = 24000000;
+    if (out < kTunerMin) {
+        out = kTunerMin;
+    }
+    if (out > static_cast<int64_t>(ESP_RTL_SDR_FREQ_MAX_HZ)) {
+        out = ESP_RTL_SDR_FREQ_MAX_HZ;
+    }
+    return static_cast<uint32_t>(out);
+}
+
+/**
+ * xtal_hz / if_offset_hz: PLL reference crystal and IF offset. Both are
+ * profile-scoped -- see rtl_profile_pll_xtal_hz()/rtl_profile_pll_if_offset_hz()
+ * in rtl_profile.hpp for the clean-room evidence behind the V3c-specific
+ * IF offset (3.57 MHz, not V4's board-specific 1,814,972 Hz). Verified
+ * against 11 real V3c captures spanning 88.1-107.9 MHz plus 5 repeated
+ * tunes to the same frequency (ruling out a non-deterministic calibration
+ * search): predicted bytes match real hardware to within 1 LSB (~27 Hz)
+ * on every point. See docs/captures/NOTES.md.
+ */
+static bool encode_r820_pll(uint32_t frequency_hz, double xtal_hz, double if_offset_hz,
+                            uint8_t *r16_setup, uint8_t *r16_active, uint8_t *r20, uint8_t *r21,
+                            uint8_t *r22)
+{
+    const double lo_hz = static_cast<double>(frequency_hz) + if_offset_hz;
+    static constexpr uint16_t kMixCandidates[] = {2, 4, 8, 16, 32, 64, 128, 256, 512, 1024};
+    uint16_t chosen = 0;
+    for (const uint16_t candidate : kMixCandidates) {
+        const double vco = lo_hz * candidate;
+        if (vco >= 1.77e9 && vco <= 3.90e9) {
+            chosen = candidate;
+            break;
+        }
+    }
+    if (chosen == 0) {
+        return false;
+    }
+    const double n = (lo_hz * chosen) / (2.0 * xtal_hz);
+    int nint = static_cast<int>(std::floor(n));
+    int nfra = static_cast<int>(std::lround((n - nint) * 65536.0));
+    if (nfra >= 65536) {
+        ++nint;
+        nfra = 0;
+    }
+    if (nfra < 0 || nint < 13) {
+        return false;
+    }
+    const int packed = nint - 13;
+    const int ni2c = packed >> 2;
+    const int si2c = packed & 3;
+    if (ni2c < 0 || ni2c > 63) {
+        return false;
+    }
+    int mix_log = 0;
+    for (uint16_t value = chosen; value > 1; value >>= 1) {
+        ++mix_log;
+    }
+    const uint8_t active = static_cast<uint8_t>((((mix_log - 1) & 0x07) << 5) | 0x04);
+    *r16_active = active;
+    *r16_setup = static_cast<uint8_t>(active + 0x20);
+    *r20 = static_cast<uint8_t>((si2c << 6) | ni2c);
+    *r21 = static_cast<uint8_t>(nfra & 0xff);
+    *r22 = static_cast<uint8_t>((nfra >> 8) & 0xff);
+    return true;
+}
+
+/* -------------------------------------------------------------------------- */
+/* USB control                                                                */
+/* -------------------------------------------------------------------------- */
+
+static void ctrl_cb(usb_transfer_t *xfer)
+{
+    auto *h = static_cast<esp_rtl_sdr_handle *>(xfer->context);
+    if (h == nullptr) {
+        return;
+    }
+    h->ctrl_status = (xfer->status == USB_TRANSFER_STATUS_COMPLETED) ? ESP_OK : ESP_FAIL;
+    h->ctrl_stall = (xfer->status == USB_TRANSFER_STATUS_STALL);
+    h->ctrl_data_len = rtl_usb::ctrl_data_bytes(xfer->actual_num_bytes);
+    h->ctrl_inflight.store(false, std::memory_order_release);
+    xSemaphoreGive(h->ctrl_sem);
+}
+
+static void clear_profile_runtime_state(esp_rtl_sdr_handle *h)
+{
+    if (h == nullptr) {
+        return;
+    }
+    /* Any of these can leave the tuner in a state this cache no longer
+     * describes, so forget it and let the next tune rewrite in full. */
+    h->tuner_reg_known = 0;
+    h->profile = RtlProfileId::Unknown;
+    h->device_caps = 0;
+    h->frontend_applied_valid = false;
+    h->frontend_applied = MeasuredV4FrontendPlan{};
+    h->tuner_reg05_low_bits = 0x03;
+    h->tuner_reg07 = 0x75;
+    h->tuner_auto_applied = false;
+    rtl_profile_clear_bias_request(h->bias_tee_want);
+    h->rtl_agc_want = false;
+    h->gain_mode = ESP_RTL_SDR_GAIN_MODE_AUTO;
+    h->gain_tenth_db = 0;
+    h->pending_retune_hz = 0;
+    h->pending_gain = false;
+    h->pending_gain_mode = false;
+    h->pending_bias = false;
+    h->pending_rtl_agc = false;
+    h->pending_bandwidth = false;
+    h->bandwidth_requested_hz = 0;
+    h->hf_direct_min_hz = 0;
+    h->bandwidth_applied = {};
+    h->bandwidth_applied_rf_hz = 0;
+    h->bandwidth_applied_valid = false;
+    h->passport = {};
+    h->passport_valid = false;
+}
+
+static void apply_profile_to_handle(esp_rtl_sdr_handle *h, RtlProfileId profile,
+                                    const esp_rtl_sdr_device_info_t &info)
+{
+    h->profile = profile;
+    h->device_caps = rtl_profile_device_capabilities(profile);
+    h->gain_mode = rtl_profile_default_gain_mode(profile);
+    h->info = info;
+    h->info.present = (profile != RtlProfileId::Unknown);
+}
+
+/* Pump client events until ctrl_xfer's callback has run. After a disconnect
+ * the USB stack completes an in-flight control transfer (NO_DEVICE) on the
+ * next client event pass; only the client task may pump, others just wait. */
+static bool wait_ctrl_idle(esp_rtl_sdr_handle *h, uint32_t timeout_ms)
+{
+    const TickType_t started = xTaskGetTickCount();
+    while (h->ctrl_inflight.load(std::memory_order_acquire)) {
+        if (xTaskGetTickCount() - started >= pdMS_TO_TICKS(timeout_ms)) {
+            return false;
+        }
+        if (h->client != nullptr && xTaskGetCurrentTaskHandle() == h->client_task) {
+            (void)usb_host_client_handle_events(h->client, pdMS_TO_TICKS(5));
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(5));
+        }
+    }
+    return true;
+}
+
+static void defer_device_close(esp_rtl_sdr_handle *h, usb_device_handle_t dev)
+{
+    for (usb_device_handle_t &slot : h->deferred_close) {
+        if (slot == dev) {
+            return;
+        }
+    }
+    for (usb_device_handle_t &slot : h->deferred_close) {
+        if (slot == nullptr) {
+            slot = dev;
+            ESP_LOGW(TAG, "device close deferred until the control transfer completes");
+            return;
+        }
+    }
+    ESP_LOGE(TAG, "device close deferred list full: handle leaked");
+}
+
+/* usb_host_device_close() asserts if a control transfer is still in flight on
+ * the device (seen on a Tab5 when a dongle dropped out mid-init). Let it
+ * complete first, then close under ctrl_mutex so no new transfer can start.
+ * If it never completes, park the handle for retry_deferred_closes() rather
+ * than crash or lose it. Returns true when the device was closed. */
+static bool close_device_safely(esp_rtl_sdr_handle *h, usb_device_handle_t dev)
+{
+    if (h == nullptr || h->client == nullptr || dev == nullptr) {
+        return false;
+    }
+    const uint32_t wait_ms = h->cfg.control_timeout_ms + 500;
+    (void)wait_ctrl_idle(h, wait_ms);  // lets a submitter finish and drop ctrl_mutex
+    /* A holder can keep ctrl_mutex through all three attempts of
+     * ctrl_transfer_locked(), each up to control_timeout_ms + 200 ms, plus
+     * the STALL back-off. ctrl_inflight is false during that back-off, so
+     * only holding the lock proves no further attempt can reach dev. */
+    const uint32_t lock_ms = 3 * (h->cfg.control_timeout_ms + 200) + 200;
+    if (h->ctrl_mutex == nullptr ||
+        xSemaphoreTake(h->ctrl_mutex, pdMS_TO_TICKS(lock_ms)) != pdTRUE) {
+        ESP_LOGE(TAG, "device close skipped: control transfer path still busy");
+        defer_device_close(h, dev);
+        return false;
+    }
+    bool closed = false;
+    if (wait_ctrl_idle(h, wait_ms)) {
+        closed = usb_host_device_close(h->client, dev) == ESP_OK;
+    } else {
+        ESP_LOGE(TAG, "device close skipped: control transfer still in flight");
+    }
+    xSemaphoreGive(h->ctrl_mutex);
+    if (!closed) {
+        defer_device_close(h, dev);
+    }
+    return closed;
+}
+
+/* Client task: close parked handles once the control path is idle. Never
+ * blocks, so it can run on every event pass. */
+static void retry_deferred_closes(esp_rtl_sdr_handle *h)
+{
+    if (h->client == nullptr || h->ctrl_mutex == nullptr ||
+        h->ctrl_inflight.load(std::memory_order_acquire)) {
+        return;
+    }
+    bool any = false;
+    for (usb_device_handle_t slot : h->deferred_close) {
+        any |= slot != nullptr;
+    }
+    if (!any || xSemaphoreTake(h->ctrl_mutex, 0) != pdTRUE) {
+        return;
+    }
+    for (usb_device_handle_t &slot : h->deferred_close) {
+        if (slot != nullptr && !h->ctrl_inflight.load(std::memory_order_acquire) &&
+            usb_host_device_close(h->client, slot) == ESP_OK) {
+            ESP_LOGI(TAG, "deferred device close completed");
+            slot = nullptr;
+        }
+    }
+    xSemaphoreGive(h->ctrl_mutex);
+}
+
+static void close_opened_device(esp_rtl_sdr_handle *h)
+{
+    if (h == nullptr) {
+        return;
+    }
+    const uint8_t addr = h->open_addr;
+    if (h->iface_claimed && h->dev != nullptr && h->client != nullptr) {
+        usb_host_interface_release(h->client, h->dev, 0);
+        h->iface_claimed = false;
+    }
+    if (h->dev != nullptr && h->client != nullptr) {
+        close_device_safely(h, h->dev);
+        h->dev = nullptr;
+    }
+    h->open_addr = 0;
+    h->usb_parent_addr = 0;
+    h->usb_hub_port = 0;
+    if (addr != 0 && session_lock()) {
+        rtl_claim_release(&s_usb_session.claims, addr, h->logical_index);
+        session_unlock();
+    }
+}
+
+/* Caller holds ctrl_mutex. */
+static esp_err_t ctrl_transfer_locked(esp_rtl_sdr_handle *h, usb_device_handle_t dev, uint8_t bm,
+                                      uint8_t bRequest, uint16_t wValue, uint16_t wIndex,
+                                      const uint8_t *data, uint16_t wLength, bool expect_stall,
+                                      uint8_t *response, uint16_t response_length)
+{
+    if (h->ctrl_inflight.load(std::memory_order_acquire)) {
+        /* A timed-out transfer has not completed yet; ctrl_xfer cannot be reused. */
+        return ESP_RTL_SDR_ERR_TIMEOUT;
+    }
+    if (!rtl_usb::ctrl_request_allowed(bm, wIndex, wLength, kCtrlXferBytes)) {
+        RTL_LOGE(h, "control request rejected before submit: type=%02x index=%04x len=%u, buffer holds %u",
+                 static_cast<unsigned>(bm), static_cast<unsigned>(wIndex), static_cast<unsigned>(wLength),
+                 static_cast<unsigned>(kCtrlXferBytes - sizeof(usb_setup_packet_t)));
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_err_t final_err = ESP_FAIL;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        usb_transfer_t *x = h->ctrl_xfer;
+        auto *setup = reinterpret_cast<usb_setup_packet_t *>(x->data_buffer);
+        setup->bmRequestType = bm;
+        setup->bRequest = bRequest;
+        setup->wValue = wValue;
+        setup->wIndex = wIndex;
+        setup->wLength = wLength;
+        if ((bm & USB_BM_REQUEST_TYPE_DIR_IN) == 0 && wLength > 0 && data != nullptr) {
+            std::memcpy(x->data_buffer + sizeof(usb_setup_packet_t), data, wLength);
+        }
+        x->num_bytes = sizeof(usb_setup_packet_t) + wLength;
+        x->device_handle = dev;
+        x->bEndpointAddress = 0;
+        x->callback = ctrl_cb;
+        x->context = h;
+        x->timeout_ms = h->cfg.control_timeout_ms;
+
+        h->ctrl_status = ESP_FAIL;
+        h->ctrl_stall = false;
+        h->ctrl_data_len = 0;
+        xSemaphoreTake(h->ctrl_sem, 0);
+
+        h->ctrl_inflight.store(true, std::memory_order_release);
+        esp_err_t ret = usb_host_transfer_submit_control(h->client, x);
+        if (ret != ESP_OK) {
+            h->ctrl_inflight.store(false, std::memory_order_release);
+            final_err = ESP_RTL_SDR_ERR_USB;
+            break;
+        }
+        bool completed = false;
+        const TickType_t wait_ticks = pdMS_TO_TICKS(h->cfg.control_timeout_ms + 200);
+        if (xTaskGetCurrentTaskHandle() == h->client_task) {
+            const TickType_t started = xTaskGetTickCount();
+            do {
+                if (xSemaphoreTake(h->ctrl_sem, 0) == pdTRUE) {
+                    completed = true;
+                    break;
+                }
+                (void)usb_host_client_handle_events(h->client, pdMS_TO_TICKS(5));
+            } while (xTaskGetTickCount() - started < wait_ticks);
+        } else {
+            completed = xSemaphoreTake(h->ctrl_sem, wait_ticks) == pdTRUE;
+        }
+        if (!completed) {
+            final_err = ESP_RTL_SDR_ERR_TIMEOUT;
+            break;
+        }
+        if (h->ctrl_status == ESP_OK) {
+            if (rtl_usb::is_in(bm) && response != nullptr && response_length > 0) {
+                const uint16_t expected = (response_length < wLength) ? response_length : wLength;
+                const uint16_t got = (h->ctrl_data_len < expected) ? h->ctrl_data_len : expected;
+                std::memcpy(response, x->data_buffer + sizeof(usb_setup_packet_t), got);
+                if (got != expected) {
+                    /* Never let the caller see bytes left in the buffer by an earlier transfer. */
+                    std::memset(response + got, 0, expected - got);
+                    RTL_LOGW(h, "control read came back short: %u of %u (value=%04x index=%04x)",
+                             static_cast<unsigned>(got), static_cast<unsigned>(expected),
+                             static_cast<unsigned>(wValue), static_cast<unsigned>(wIndex));
+                    final_err = ESP_RTL_SDR_ERR_USB;
+                    break;
+                }
+            }
+            final_err = ESP_OK;
+            break;
+        }
+        if (h->ctrl_stall) {
+            if (expect_stall) {
+                final_err = ESP_OK;
+                break;
+            }
+            /* EP0 STALL: recover then retry (common after bulk pause / SYS writes). */
+            vTaskDelay(pdMS_TO_TICKS(attempt == 0 ? 25 : 50));
+            continue;
+        }
+        final_err = ESP_RTL_SDR_ERR_USB;
+        break;
+    }
+    return final_err;
+}
+
+static esp_err_t ctrl_submit_device(esp_rtl_sdr_handle *h, usb_device_handle_t dev, uint8_t bm,
+                                    uint8_t bRequest, uint16_t wValue, uint16_t wIndex,
+                                    const uint8_t *data, uint16_t wLength, bool expect_stall,
+                                    uint8_t *response = nullptr, uint16_t response_length = 0)
+{
+    if (h->ctrl_xfer == nullptr || dev == nullptr) {
+        return ESP_RTL_SDR_ERR_USB;
+    }
+    xSemaphoreTake(h->ctrl_mutex, portMAX_DELAY);
+    const esp_err_t err = ctrl_transfer_locked(h, dev, bm, bRequest, wValue, wIndex, data,
+                                               wLength, expect_stall, response, response_length);
+    xSemaphoreGive(h->ctrl_mutex);
+    return err;
+}
+
+static esp_err_t ctrl_submit(esp_rtl_sdr_handle *h, uint8_t bm, uint8_t bRequest,
+                             uint16_t wValue, uint16_t wIndex, const uint8_t *data,
+                             uint16_t wLength, bool expect_stall)
+{
+    if (h == nullptr || h->ctrl_xfer == nullptr) {
+        return ESP_RTL_SDR_ERR_USB;
+    }
+    /* Read h->dev under ctrl_mutex: a disconnect closes it under the same lock, so a transfer can
+     * never be submitted to a device that was just closed. device_gone covers the interval between
+     * the unplug event and that close. */
+    xSemaphoreTake(h->ctrl_mutex, portMAX_DELAY);
+    usb_device_handle_t dev = h->dev;
+    if (h->device_gone) {
+        dev = nullptr;
+    }
+    const esp_err_t err =
+        dev == nullptr ? ESP_RTL_SDR_ERR_USB
+                       : ctrl_transfer_locked(h, dev, bm, bRequest, wValue, wIndex, data,
+                                              wLength, expect_stall, nullptr, 0);
+    xSemaphoreGive(h->ctrl_mutex);
+    return err;
+}
+
+static uint16_t tuner_i2c_value_for_handle(const esp_rtl_sdr_handle *h)
+{
+    if (h == nullptr) {
+        return kBlogV4TunerI2cValue;
+    }
+    const uint16_t v = rtl_profile_tuner_i2c_value(h->profile);
+    return v != 0 ? v : kBlogV4TunerI2cValue;
+}
+
+static RtlControlRecord map_tuner_record_for_profile(esp_rtl_sdr_handle *h,
+                                                     const RtlControlRecord &rec)
+{
+    return rtl_profile_map_tuner_record(h != nullptr ? h->profile : RtlProfileId::BlogV4,
+                                         rec);
+}
+
+static esp_err_t run_record(esp_rtl_sdr_handle *h, const RtlControlRecord &rec,
+                           bool expect_stall)
+{
+    const RtlControlRecord mapped = map_tuner_record_for_profile(h, rec);
+    const esp_err_t err = ctrl_submit(h, mapped.request_type, 0, mapped.value, mapped.index,
+                                      mapped.data, mapped.length, expect_stall);
+    if (err != ESP_OK || h->ctrl_stall) {
+        h->tuner_reg_known = 0;
+    } else if (mapped.request_type == 0x40 && mapped.index == 0x0610 &&
+               mapped.value == tuner_i2c_value_for_handle(h)) {
+        if (h->profile == RtlProfileId::NooelecSmartV5 && mapped.length >= 2) {
+            /* AUTO preserves current gain nibbles. Reinit writes 05/07 in a
+             * burst, so include bursts when returning from Q to the tuner. */
+            for (unsigned i = 1; i < mapped.length; ++i) {
+                const unsigned reg = mapped.data[0] + i - 1;
+                if (reg == 0x05) h->tuner_reg05_low_bits = mapped.data[i] & 0x1f;
+                if (reg == 0x07) h->tuner_reg07 = mapped.data[i];
+            }
+        }
+        if (mapped.length == 2 && mapped.data[0] < 32) {
+            const uint8_t reg = mapped.data[0];
+            h->tuner_reg_val[reg] = mapped.data[1];
+            h->tuner_reg_known |= (1u << reg);
+        } else if (mapped.length != 1) {
+            h->tuner_reg_known = 0;
+        }
+    }
+    if (err != ESP_OK && !expect_stall) {
+        /* Name the record the device rejected.
+         *
+         * Profiles that borrow another board's init template (the R820T2
+         * 0x74->0x34 remap used by Blog V3 and Nooelec) will have records
+         * their silicon does not accept, and "Dev N EP 0 STALL" from USBH
+         * alone cannot say which. Without this, closing those gaps means
+         * guessing at register tables - which is exactly what this driver
+         * has deliberately avoided doing.
+         *
+         * Logged at warning level and the error is still returned; this only
+         * adds attribution, it does not change control flow. */
+        RTL_LOGW(h,
+                 "ctrl record rejected: profile=%s req=0x%02x value=0x%04x "
+                 "index=0x%04x len=%u data0=0x%02x -> %s%s",
+                 rtl_profile_name(h->profile), mapped.request_type,
+                 static_cast<unsigned>(mapped.value),
+                 static_cast<unsigned>(mapped.index),
+                 static_cast<unsigned>(mapped.length),
+                 static_cast<unsigned>(mapped.data[0]), esp_err_to_name(err),
+                 h->ctrl_stall ? " (STALL)" : "");
+    }
+    return err;
+}
+
+/*
+ * RTL2832U's I2C-passthrough (used for every tuner chip-id probe, including
+ * kBlogV3ProbeSelect/Read below) does not respond to ANY I2C address until
+ * the demod's own SYS/DEMOD bring-up has run -- confirmed by direct PC/pyusb
+ * capture 2026-09-11 against a real RTL-SDR Blog V4: probing the V4's own
+ * correct tuner address (R828D @ 0x74) cold gets the exact same STALL as
+ * every other candidate address; replaying just the measured
+ * kRtlInitTransfers[0..kDemodBringupRecordCount) prefix first (the same
+ * demod-generic writes this table already runs before ITS OWN tuner
+ * auto-detect sweep at kRtlInitTransfers[kDemodBringupRecordCount..]) makes
+ * that same probe succeed immediately after. This bring-up is demod-level,
+ * not V4-board-specific, so it is safe to run ahead of an ambiguous device's
+ * tuner probe. Without it, probe_blog_v3_tuner() below can never succeed
+ * against ANY real hardware, which is why the V3/Nooelec profiles have
+ * stayed "not Hardware-verified" -- the identification method itself could
+ * not have worked, independent of what tuner is actually attached.
+ */
+constexpr size_t kDemodBringupRecordCount = 86;
+
+static void run_demod_bringup(esp_rtl_sdr_handle *h, usb_device_handle_t dev)
+{
+    for (size_t i = 0; i < kDemodBringupRecordCount; ++i) {
+        const RtlControlRecord &rec = kRtlInitTransfers[i];
+        (void)ctrl_submit_device(h, dev, rec.request_type, 0, rec.value, rec.index, rec.data,
+                                 rec.length, false);
+    }
+}
+
+static bool probe_blog_v3_tuner(esp_rtl_sdr_handle *h, usb_device_handle_t dev,
+                                RtlProfileProbeResult *out_probe)
+{
+    if (out_probe == nullptr) {
+        return false;
+    }
+    *out_probe = {};
+    run_demod_bringup(h, dev);
+    if (ctrl_submit_device(h, dev, kBlogV3ProbeSelect.request_type, 0,
+                           kBlogV3ProbeSelect.value, kBlogV3ProbeSelect.index,
+                           kBlogV3ProbeSelect.data, kBlogV3ProbeSelect.length,
+                           false) != ESP_OK) {
+        return false;
+    }
+    uint8_t chip_id = 0;
+    if (ctrl_submit_device(h, dev, kBlogV3ProbeRead.request_type, 0, kBlogV3ProbeRead.value,
+                           kBlogV3ProbeRead.index, kBlogV3ProbeRead.data,
+                           kBlogV3ProbeRead.length, false, &chip_id,
+                           sizeof(chip_id)) != ESP_OK) {
+        return false;
+    }
+    out_probe->completed = true;
+    out_probe->chip_id = chip_id;
+    return rtl_profile_v3_probe_matches(*out_probe);
+}
+
+static esp_err_t run_init_table(esp_rtl_sdr_handle *h)
+{
+    ESP_LOGI(TAG, "init begin profile=%s records=%u", rtl_profile_name(h->profile),
+             static_cast<unsigned>(std::size(kRtlInitTransfers)));
+    size_t skipped = 0;
+    for (size_t i = 0; i < std::size(kRtlInitTransfers); ++i) {
+        if (!rtl_profile_allows_init_record(h->profile, kRtlInitTransfers[i])) {
+            skipped++;
+            continue;
+        }
+        const bool stall = i >= kRtlInitExpectedStallFirst && i <= kRtlInitExpectedStallLast;
+        esp_err_t e = run_record(h, kRtlInitTransfers[i], stall);
+        if (e != ESP_OK) {
+            ESP_LOGE(TAG,
+                     "init failed profile=%s record=%u value=0x%04x index=0x%04x result=%s",
+                     rtl_profile_name(h->profile), static_cast<unsigned>(i),
+                     static_cast<unsigned>(kRtlInitTransfers[i].value),
+                     static_cast<unsigned>(kRtlInitTransfers[i].index),
+                     esp_rtl_sdr_err_to_name(e));
+            return e;
+        }
+    }
+    ESP_LOGI(TAG, "init complete profile=%s skipped_v4_board=%u",
+             rtl_profile_name(h->profile), static_cast<unsigned>(skipped));
+    return ESP_OK;
+}
+
+static esp_err_t run_sample_rate(esp_rtl_sdr_handle *h, uint32_t sample_rate_sps)
+{
+    uint32_t exact = sample_rate_sps;
+    if (!esp_rtl_sdr_quantize_sample_rate(sample_rate_sps, &exact)) {
+        return ESP_RTL_SDR_ERR_BAD_RATE;
+    }
+    /* Register value, not the realized ratio. quantize() already folded the
+     * bit-27 mirror into `exact`. Masking again clears bit 28, which is what
+     * demod bytes 0x9f..0xa2 store; the silicon mirrors bit 27 itself. */
+    const uint32_t ratio = resampler_ratio_register(exact);
+    for (size_t i = kRtlSampleRateFirst; i <= kRtlSampleRateLast; ++i) {
+        RtlControlRecord rec = kRtlInitTransfers[i];
+        if (i == kRtlSampleRateRatioHighIndex) {
+            rec.data[0] = static_cast<uint8_t>(ratio >> 24);
+            rec.data[1] = static_cast<uint8_t>(ratio >> 16);
+        } else if (i == kRtlSampleRateRatioLowIndex) {
+            rec.data[0] = static_cast<uint8_t>(ratio >> 8);
+            rec.data[1] = static_cast<uint8_t>(ratio);
+        }
+        esp_err_t e = run_record(h, rec, false);
+        if (e != ESP_OK) {
+            h->tuner_reg_known = 0;
+            return e;
+        }
+    }
+    /* Experimental readback: page 1, individual resampler bytes 0x9f..0xa2.
+     * Read each byte separately so host endianness cannot mask a mismatch. */
+    uint32_t observed = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        uint8_t value = 0;
+        const esp_err_t err = ctrl_submit_device(h, h->dev, 0xc0, 0,
+            static_cast<uint16_t>(((0x9fu + i) << 8) | 0x20u), 1,
+            nullptr, 1, false, &value, 1);
+        if (err != ESP_OK) {
+            RTL_LOGW(h, "rate readback failed sps=%u reg=0x%02x err=%s",
+                     static_cast<unsigned>(exact), 0x9fu + i, esp_err_to_name(err));
+            return ESP_OK;  // Diagnostic only; preserve the stream-start result.
+        }
+        observed = (observed << 8) | value;
+    }
+    RTL_LOGI(h, "rate readback sps=%u expected=0x%08x actual=0x%08x match=%u",
+             static_cast<unsigned>(exact), static_cast<unsigned>(ratio),
+             static_cast<unsigned>(observed), static_cast<unsigned>(observed == ratio));
+    return ESP_OK;
+}
+
+static esp_err_t run_records(esp_rtl_sdr_handle *h, const RtlControlRecord *tab, size_t n);
+
+static esp_err_t run_profile_demod_if_restore(esp_rtl_sdr_handle *h)
+{
+    const uint32_t demod_if_hz = rtl_profile_demod_if_restore_hz(h->profile);
+    if (demod_if_hz == 0) {
+        return ESP_OK;
+    }
+    /* Time these separately from the tuner writes. Every one of the 22
+     * tuner records in run_tune() costs a uniform ~6.85 ms - too slow for
+     * a USB control transfer and too uniform to be per-register device
+     * work. These are 2832U demod writes that do NOT pass through the I2C
+     * repeater, so if they are fast the repeater is the cost and the fix
+     * is fewer tuner writes, not lower latency. */
+    const int64_t t_if0 = esp_timer_get_time();
+    for (size_t i = kRtlStandardIfFirst; i <= kRtlStandardIfLast; ++i) {
+        esp_err_t e = run_record(h, kRtlInitTransfers[i], false);
+        if (e != ESP_OK) {
+            return e;
+        }
+    }
+    ESP_LOGI(TAG, "demod IF restore profile=%s pll_if_hz=%u demod_if_hz=%u applied=1 records=%u",
+             rtl_profile_name(h->profile),
+             static_cast<unsigned>(rtl_profile_pll_if_offset_hz(h->profile)),
+             static_cast<unsigned>(demod_if_hz),
+             static_cast<unsigned>(kRtlStandardIfLast - kRtlStandardIfFirst + 1));
+    {
+        const int64_t d = esp_timer_get_time() - t_if0;
+        const size_t n_if = kRtlStandardIfLast - kRtlStandardIfFirst + 1;
+        RTL_LOGD(h, "demod IF records: n=%u total_us=%lld per_us=%lld (no tuner I2C)",
+                 (unsigned)n_if, (long long)d, (long long)(d / (n_if ? n_if : 1)));
+    }
+    return ESP_OK;
+}
+
+static esp_err_t run_v3_direct_tune(esp_rtl_sdr_handle *h, uint32_t frequency_hz)
+{
+    const uint32_t nco =
+        rtl_profile_v3_direct_nco_word(frequency_hz, h->freq_correction_ppm);
+    const RtlControlRecord records[] = {
+        {0x0120, 0x0011, 0x40, 1, {0x10, 0, 0, 0, 0, 0, 0, 0}},
+        {0x0120, 0x000a, 0xc0, 1, {0, 0, 0, 0, 0, 0, 0, 0}},
+        {0x1920, 0x0011, 0x40, 1,
+         {static_cast<uint8_t>(nco >> 16), 0, 0, 0, 0, 0, 0, 0}},
+        {0x0120, 0x000a, 0xc0, 1, {0, 0, 0, 0, 0, 0, 0, 0}},
+        {0x1a20, 0x0011, 0x40, 1,
+         {static_cast<uint8_t>(nco >> 8), 0, 0, 0, 0, 0, 0, 0}},
+        {0x0120, 0x000a, 0xc0, 1, {0, 0, 0, 0, 0, 0, 0, 0}},
+        {0x1b20, 0x0011, 0x40, 1,
+         {static_cast<uint8_t>(nco), 0, 0, 0, 0, 0, 0, 0}},
+        {0x0120, 0x000a, 0xc0, 1, {0, 0, 0, 0, 0, 0, 0, 0}},
+    };
+    ESP_LOGI(TAG, "%s direct tune rf=%u Hz ppm=%d nco=%06x input=Q",
+             rtl_profile_name(h->profile),
+             static_cast<unsigned>(frequency_hz), static_cast<int>(h->freq_correction_ppm),
+             static_cast<unsigned>(nco));
+    return run_records(h, records, std::size(records));
+}
+
+static esp_err_t run_v3_enter_direct(esp_rtl_sdr_handle *h, uint32_t frequency_hz)
+{
+    for (size_t i = 0; i <= kRtlTunerCleanupLast; ++i) {
+        esp_err_t err = run_record(h, kRtlCleanupTransfers[i], false);
+        if (err != ESP_OK) {
+            return err;
+        }
+    }
+    esp_err_t err = run_records(h, kBlogV3DirectEnable, std::size(kBlogV3DirectEnable));
+    if (err == ESP_OK) {
+        err = run_v3_direct_tune(h, frequency_hz);
+    }
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "%s RF mode NORMAL_TUNER -> DIRECT_SAMPLING_Q",
+                 rtl_profile_name(h->profile));
+    }
+    return err;
+}
+
+static esp_err_t apply_r820t2_gain_records(esp_rtl_sdr_handle *h, int tenth_db,
+                                           int *applied_tenth);
+static esp_err_t apply_tuner_agc_auto_records(esp_rtl_sdr_handle *h);
+
+static esp_err_t run_v3_tuner_reinit(esp_rtl_sdr_handle *h)
+{
+    for (size_t i = kRtlTunerReinitFirst; i <= kRtlTunerReinitLast; ++i) {
+        esp_err_t err = run_record(h, kRtlInitTransfers[i], false);
+        if (err != ESP_OK) {
+            return err;
+        }
+    }
+    return ESP_OK;
+}
+
+/* Reinit resets 05/07 to 83/75. Restore an explicitly applied gain mode before native IQ resumes,
+ * rather than reporting a stale gain. This must run only once the I2C repeater has been switched
+ * back on (kBlogV3TunerRepeaterOn after the reinit and demod IF restore): written inside the reinit
+ * itself it is STALLed, which made every start after a manual gain fail on the Nooelec. */
+static esp_err_t run_nooelec_gain_restore(esp_rtl_sdr_handle *h)
+{
+    if (h->profile != RtlProfileId::NooelecSmartV5) return ESP_OK;
+    if (h->gain_mode == ESP_RTL_SDR_GAIN_MODE_MANUAL) {
+        return apply_r820t2_gain_records(h, h->gain_tenth_db, &h->gain_tenth_db);
+    }
+    if (h->tuner_auto_applied) return apply_tuner_agc_auto_records(h);
+    return ESP_OK;
+}
+
+static esp_err_t run_v3_leave_direct(esp_rtl_sdr_handle *h)
+{
+    esp_err_t err = run_records(h, kBlogV3TunerRepeaterOn,
+                                std::size(kBlogV3TunerRepeaterOn));
+    if (err == ESP_OK) {
+        err = run_v3_tuner_reinit(h);
+    }
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = run_profile_demod_if_restore(h);
+    if (err == ESP_OK) {
+        err = run_records(h, kBlogV3DirectDisable, std::size(kBlogV3DirectDisable));
+    }
+    return err;
+}
+
+static bool profile_has_hf_direct_route(RtlProfileId profile)
+{
+    return profile == RtlProfileId::BlogV4L || profile == RtlProfileId::BlogV4;
+}
+
+/* V4L/V4: tune this RF directly on the tuner (no 28.8 MHz upconverter). The
+ * upconverter's LO harmonic folds strong MW (f) onto 28.8 MHz - f, which puts
+ * AM broadcast stations on CB channels; the direct input avoids that. */
+static bool hf_direct_route(const esp_rtl_sdr_handle *h, uint32_t rf_hz)
+{
+    return h != nullptr && profile_has_hf_direct_route(h->profile) &&
+           h->hf_direct_min_hz != 0 && rf_hz >= h->hf_direct_min_hz &&
+           rf_hz < ESP_RTL_SDR_XTAL_HZ;
+}
+
+/**
+ * Program R828D PLL for *user RF* frequency_hz.
+ * Blog V4 HF (public): RF < 28.8 MHz is upconverted by 28.8 MHz before the tuner.
+ * User-facing metrics keep RF; only the PLL pack uses tuner_hz.
+ */
+static esp_err_t run_tune(esp_rtl_sdr_handle *h, uint32_t frequency_hz,
+                          uint32_t tuner_if_hz = 0)
+{
+    if (h != nullptr && !rtl_profile_supports_rf_hz(h->profile, frequency_hz)) {
+        ESP_LOGW(TAG, "profile %s rejects rf=%u",
+                 rtl_profile_name(h->profile), static_cast<unsigned>(frequency_hz));
+        return ESP_RTL_SDR_ERR_BAD_FREQ;
+    }
+    const RtlProfileId profile = h != nullptr ? h->profile : RtlProfileId::BlogV4;
+    const bool hf_direct = hf_direct_route(h, frequency_hz);
+    const uint32_t tuner_base =
+        rtl_profile_tuner_frequency_hz(profile, frequency_hz, hf_direct);
+    const uint32_t tune_hz =
+        apply_freq_correction_hz(tuner_base, h != nullptr ? h->freq_correction_ppm : 0);
+    uint8_t r16_setup = 0, r16_active = 0, r20 = 0, r21 = 0, r22 = 0;
+    const double xtal_hz = rtl_profile_pll_xtal_hz(profile);
+    const double if_offset_hz = tuner_if_hz != 0 ? static_cast<double>(tuner_if_hz)
+                                                  : rtl_profile_pll_if_offset_hz(profile);
+    if (!encode_r820_pll(tune_hz, xtal_hz, if_offset_hz, &r16_setup, &r16_active, &r20, &r21,
+                         &r22)) {
+        return ESP_RTL_SDR_ERR_BAD_FREQ;
+    }
+    const bool hf = (rtl_profile_device_capabilities(profile) &
+                     ESP_RTL_SDR_CAP_HF_UPCONVERTER) != 0 &&
+                    esp_rtl_sdr_frequency_uses_hf_upconverter(frequency_hz) && !hf_direct;
+    ESP_LOGI(TAG,
+             "tune rf=%u Hz tuner=%u Hz ppm=%d hf_upconv=%d r16=%02x/%02x r20=%02x r21=%02x r22=%02x pll_if_hz=%u",
+             static_cast<unsigned>(frequency_hz), static_cast<unsigned>(tune_hz),
+             h != nullptr ? static_cast<int>(h->freq_correction_ppm) : 0, hf ? 1 : 0, r16_setup,
+              r16_active, r20, r21, r22, static_cast<unsigned>(if_offset_hz));
+    if (h != nullptr) {
+        h->last_pll_if_hz = static_cast<uint32_t>(if_offset_hz + 0.5);
+        h->last_lo_hz = r820t2::lo_hz(tune_hz, if_offset_hz);
+    }
+    /* The R820T2 RF mux and tracking filter follow the LO actually programmed (issue #25); the V4L above 28.8 MHz
+     * switches on the same rows (our 2026-10-01 captures). */
+    const r820t2::Band *band = nullptr;
+    if (r820t2::profile_uses_band_select(profile) || r820t2::v4l_uses_band_select(profile, frequency_hz)) {
+        band = &r820t2::band_for_lo_hz(r820t2::lo_hz(tune_hz, if_offset_hz));
+    }
+    uint32_t rec_us[std::size(kRtlFinalTuneTemplate)] = {0};
+    int skipped = 0;
+    for (size_t i = 0; i < std::size(kRtlFinalTuneTemplate); ++i) {
+        RtlControlRecord rec = kRtlFinalTuneTemplate[i];
+        if (profile == RtlProfileId::BlogV4L &&
+            !measured_v4l_patch_tune_record(frequency_hz, i, rec, hf_direct)) {
+            rec_us[i] = 0;
+            skipped++;
+            continue;
+        }
+        if (band != nullptr) {
+            r820t2::patch_record(*band, rec);
+        }
+        if (profile == RtlProfileId::NooelecSmartV5 && i == 6) {
+            /* Older V4 template writes manual 0c=68 on every tune. Preserve
+             * Nooelec's captured cold f0 or explicitly applied AUTO 6b. */
+            rec.data[1] = h->tuner_auto_applied ? 0x6b :
+                h->gain_mode == ESP_RTL_SDR_GAIN_MODE_MANUAL ? 0x68 : 0xf0;
+        }
+        if (i == 3 || i == 7) {
+            rec.data[1] = r16_setup;
+        }
+        if (i == 12) {
+            rec.data[1] = r16_active;
+        }
+        if (i == 13) {
+            rec.data[1] = r20;
+        }
+        if (i == 15) {
+            rec.data[1] = r22;
+        }
+        if (i == 16) {
+            rec.data[1] = r21;
+        }
+        /* Skip a tuner write whose value is already in the register.
+         *
+         * Only 0x40 / length-2 records are tuner register writes. The
+         * length-1 pointer writes and the 0xc0 PLL-lock reads are always
+         * run: a read has no cached value and the pointer write is what
+         * makes the following read address register 0. */
+        if (rec.request_type == 0x40 && rec.length == 2 && rec.data[0] < 32) {
+            const uint8_t reg = rec.data[0];
+            if ((h->tuner_reg_known & (1u << reg)) != 0 &&
+                h->tuner_reg_val[reg] == rec.data[1]) {
+                rec_us[i] = 0;
+                skipped++;
+                continue;
+            }
+        }
+        const int64_t t_rec0 = esp_timer_get_time();
+        esp_err_t e = run_record(h, rec, false);
+        rec_us[i] = (uint32_t)(esp_timer_get_time() - t_rec0);
+        if (e != ESP_OK) {
+            return e;
+        }
+    }
+    {
+        /* Per-record timing. run_profile_tune() is 90% of a hot retune
+         * (171 of 190 ms) and the retune blanks the stream, so it is paid
+         * in lost samples. 22 records at ~7.8 ms each is far slower than a
+         * USB control transfer should be, and bus load is not the cause:
+         * with the other two receivers stopped the retune was unchanged. */
+        char tbuf[200];
+        int toff = 0;
+        for (size_t i = 0; i < std::size(kRtlFinalTuneTemplate) &&
+             toff < (int)sizeof(tbuf) - 8; ++i) {
+            toff += snprintf(tbuf + toff, sizeof(tbuf) - (size_t)toff, "%u%s",
+                             (unsigned)rec_us[i],
+                             (i + 1 < std::size(kRtlFinalTuneTemplate)) ? "," : "");
+        }
+        RTL_LOGD(h, "tune record us: %s (skipped %d of %u)", tbuf, skipped, (unsigned)std::size(kRtlFinalTuneTemplate));
+    }
+    return ESP_OK;
+}
+
+static esp_err_t run_profile_tune(esp_rtl_sdr_handle *h, uint32_t frequency_hz,
+                                  uint32_t previous_frequency_hz,
+                                  uint32_t tuner_if_hz = 0)
+{
+    const bool direct = rtl_profile_uses_v3_direct_sampling(h->profile, frequency_hz);
+    const bool was_direct = previous_frequency_hz != 0 &&
+                            rtl_profile_uses_v3_direct_sampling(h->profile,
+                                                                previous_frequency_hz);
+    if (direct) {
+        return was_direct ? run_v3_direct_tune(h, frequency_hz)
+                          : run_v3_enter_direct(h, frequency_hz);
+    }
+    if (was_direct) {
+        esp_err_t err = run_v3_leave_direct(h);
+        if (err != ESP_OK) {
+            return err;
+        }
+        err = run_records(h, kBlogV3TunerRepeaterOn,
+                          std::size(kBlogV3TunerRepeaterOn));
+        if (err != ESP_OK) {
+            return err;
+        }
+        err = run_nooelec_gain_restore(h);
+        if (err != ESP_OK) {
+            return err;
+        }
+        err = run_tune(h, frequency_hz, tuner_if_hz);
+        if (err == ESP_OK) {
+            ESP_LOGI(TAG, "%s RF mode DIRECT_SAMPLING_Q -> NORMAL_TUNER",
+                     rtl_profile_name(h->profile));
+        }
+        return err;
+    }
+    /* The RTL2832U I2C repeater is needed for tuner writes at both 0x34
+     * (V3c/V4L) and 0x74 (Blog V4). Re-assert it before every hot retune. */
+    if (rtl_profile_tuner_i2c_value(h->profile) != 0) {
+        const int64_t t_rep0 = esp_timer_get_time();
+        const esp_err_t rep = run_records(h, kBlogV3TunerRepeaterOn,
+                                          std::size(kBlogV3TunerRepeaterOn));
+        RTL_LOGD(h, "repeater gate: n=%u total_us=%lld (2832U write, no tuner I2C)",
+                 (unsigned)std::size(kBlogV3TunerRepeaterOn),
+                 (long long)(esp_timer_get_time() - t_rep0));
+        if (rep != ESP_OK) {
+            RTL_LOGW(h, "tuner repeater enable failed: %s",
+                     esp_rtl_sdr_err_to_name(rep));
+            return rep;
+        }
+    }
+    return run_tune(h, frequency_hz, tuner_if_hz);
+}
+
+/**
+ * R828D triplexer input / band FE.
+ * EP0 style: measured Blog V4 IR writes (0x0074/0x0610).
+ * UHF block: existing measured path (ADS-B class).
+ * HF / VHF: same IR envelope; reg values from measured init transitions
+ * (0xa3 / 0xe3 / 0x83 families observed in kRtlInitTransfers).
+ */
+static esp_err_t run_records(esp_rtl_sdr_handle *h, const RtlControlRecord *tab, size_t n)
+{
+    for (size_t i = 0; i < n; ++i) {
+        esp_err_t err = run_record(h, tab[i], false);
+        if (err != ESP_OK) {
+            return err;
+        }
+    }
+    return ESP_OK;
+}
+
+static const char *frontend_band_name(MeasuredV4FrontendBand band)
+{
+    return band == MeasuredV4FrontendBand::HF
+               ? "HF"
+               : (band == MeasuredV4FrontendBand::UHF ? "UHF" : "VHF");
+}
+
+/** Apply one complete capture-derived route; caller owns any bulk-pause window. */
+static esp_err_t run_band_frontend(esp_rtl_sdr_handle *h, uint32_t rf_hz,
+                                   uint8_t raw_reg05, uint8_t reg07, uint8_t reg0c,
+                                   bool bias_companion = false)
+{
+    /* Blog V4 Cable-2 / GPIO5 / Bias-T composition only. Other profiles skip. */
+    if (h == nullptr || !rtl_profile_uses_v4_hf_routing(h->profile)) {
+        if (h != nullptr) {
+            h->frontend_applied_valid = false;
+        }
+        return ESP_OK;
+    }
+    const MeasuredV4FrontendPlan plan =
+        measured_v4_frontend_plan(rf_hz, h->bias_tee_want, raw_reg05, hf_direct_route(h, rf_hz));
+    const bool uhf = plan.band == MeasuredV4FrontendBand::UHF;
+    const bool hf = plan.band == MeasuredV4FrontendBand::HF;
+    /* Above 28.8 MHz the V4's RF mux and tracking filter follow the captured band rows (issue #51), keyed on the LO the
+     * PLL is using; the measured HF route keeps its fixed values. */
+    r820t2::V4Regs mux{static_cast<uint8_t>(uhf ? 0x28 : 0x20), static_cast<uint8_t>(uhf ? 0x68 : 0x2a),
+                       static_cast<uint8_t>(hf || uhf ? 0x00 : 0x34)};
+    /* The LO run_tune programmed already includes the ppm correction; fall back to RF plus the default IF only if no
+     * tune has run on this handle yet. */
+    const uint32_t lo_hz = h->last_lo_hz != 0
+        ? h->last_lo_hz
+        : rf_hz + static_cast<uint32_t>(rtl_profile_pll_if_offset_hz(h->profile) + 0.5);
+    r820t2::v4_regs(rf_hz, lo_hz, &mux);
+    const RtlControlRecord records[] = {
+        measured_v4_ir_reg_write(0x17, mux.r17),
+        measured_v4_ir_reg_write(0x1a, mux.r1a),
+        measured_v4_ir_reg_write(0x1b, mux.r1b),
+        measured_v4_ir_reg_write(0x06, plan.reg06),
+        {0x3004, 0x0210, 0x40, 1, {plan.gpd, 0, 0, 0, 0, 0, 0, 0}},
+        {0x3003, 0x0210, 0x40, 1, {plan.gpoe, 0, 0, 0, 0, 0, 0, 0}},
+        {0x3001, 0x0210, 0x40, 1, {plan.gpo, 0, 0, 0, 0, 0, 0, 0}},
+    };
+
+    h->frontend_applied_valid = false;
+    esp_err_t err = run_records(h, records, std::size(records));
+    if (err == ESP_OK && bias_companion) {
+        constexpr RtlControlRecord companion =
+            {0x3000, 0x0210, 0x40, 1, {0x20, 0, 0, 0, 0, 0, 0, 0}};
+        err = run_record(h, companion, false);
+    }
+    if (err == ESP_OK) {
+        err = run_record(h, measured_v4_ir_reg_write(0x05, plan.reg05), false);
+    }
+    if (err == ESP_OK) {
+        err = run_record(h, measured_v4_ir_reg_write(0x07, reg07), false);
+    }
+    if (err == ESP_OK) {
+        err = run_record(h, measured_v4_ir_reg_write(0x0c, reg0c), false);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "front-end route failed rf=%u band=%s: %s",
+                 static_cast<unsigned>(rf_hz), frontend_band_name(plan.band),
+                 esp_rtl_sdr_err_to_name(err));
+        return err;
+    }
+
+    h->tuner_reg05_low_bits = plan.reg05_low_bits;
+    h->tuner_reg07 = reg07;
+    h->frontend_applied = plan;
+    h->frontend_applied_valid = true;
+    ESP_LOGI(TAG,
+             "front-end route rf=%u band=%s r6=%02x r5=%02x gpio=%02x bias=%d reg05_low=%02x",
+             static_cast<unsigned>(rf_hz), frontend_band_name(plan.band), plan.reg06,
+             plan.reg05, plan.gpo, plan.bias_tee ? 1 : 0, plan.reg05_low_bits);
+    return ESP_OK;
+}
+
+static esp_err_t run_band_frontend(esp_rtl_sdr_handle *h, uint32_t rf_hz)
+{
+    if (h->profile == RtlProfileId::BlogV4L) {
+        const auto plan = measured_v4l_frontend_plan(rf_hz, h->bias_tee_want,
+                                                       h->tuner_reg05_low_bits,
+                                                       hf_direct_route(h, rf_hz));
+        const RtlControlRecord gpio[] = {
+            {0x3004, 0x0210, 0x40, 1, {plan.gpd}},
+            {0x3003, 0x0210, 0x40, 1, {plan.gpoe}},
+            {0x3001, 0x0210, 0x40, 1, {plan.gpo}},
+        };
+        esp_err_t err = run_records(h, gpio, std::size(gpio));
+        if (err == ESP_OK) {
+            err = run_record(h, measured_v4_ir_reg_write(0x05, plan.reg05), false);
+        }
+        return err;
+    }
+    const bool uhf = measured_v4_frontend_band(rf_hz) == MeasuredV4FrontendBand::UHF;
+    const uint8_t reg0c = (h->tuner_auto_applied || uhf) ? kMeasuredV4TunerAgcReg0c
+                                                        : kMeasuredV4GainReg0c;
+    return run_band_frontend(h, rf_hz, h->tuner_reg05_low_bits, h->tuner_reg07, reg0c);
+}
+
+/* Filter, PLL and demod IF are one paused-IQ operation. The vendor PC
+ * captures prove matching controls at 2.4 MS/s, not analog passband. */
+static esp_err_t run_bandwidth_program(esp_rtl_sdr_handle *h, uint32_t rf_hz,
+                                       uint32_t previous_rf_hz,
+                                       const MeasuredTunerBandwidthPlan &plan)
+{
+    bool left_direct = false;
+    if (previous_rf_hz != 0 &&
+        rtl_profile_uses_v3_direct_sampling(h->profile, previous_rf_hz)) {
+        const esp_err_t leave = run_v3_leave_direct(h);
+        if (leave != ESP_OK) return leave;
+        previous_rf_hz = 0; /* already left Q-branch before filter writes */
+        left_direct = true;
+    }
+    esp_err_t err = run_records(h, kBlogV3TunerRepeaterOn,
+                                 std::size(kBlogV3TunerRepeaterOn));
+    if (err == ESP_OK && left_direct) err = run_nooelec_gain_restore(h);
+    if (err == ESP_OK) err = run_record(h, measured_v4_ir_reg_write(0x0a, plan.reg0a), false);
+    if (err == ESP_OK) err = run_record(h, measured_v4_ir_reg_write(0x0b, plan.reg0b), false);
+    if (err == ESP_OK) err = run_profile_tune(h, rf_hz, previous_rf_hz, plan.if_hz);
+    if (err != ESP_OK) return err;
+    RtlControlRecord demod_if[kMeasuredBandwidthDemodIfRecordCount];
+    measured_bandwidth_demod_if_records(plan, demod_if);
+    err = run_records(h, demod_if, std::size(demod_if));
+    return err == ESP_OK ? run_band_frontend(h, rf_hz) : err;
+}
+
+/* On a failed live write, restore the saved RF/filter/PLL/IF before IQ resumes. */
+static esp_err_t apply_bandwidth_transaction(esp_rtl_sdr_handle *h, uint32_t rf_hz,
+                                               uint32_t width_hz)
+{
+    MeasuredTunerBandwidthPlan next{};
+    if (!measured_tuner_bandwidth_plan(h->profile, rf_hz, width_hz, &next,
+                                       hf_direct_route(h, rf_hz))) {
+        return ESP_RTL_SDR_ERR_UNSUPPORTED;
+    }
+    const auto previous = h->bandwidth_applied;
+    const uint32_t previous_rf = h->bandwidth_applied_rf_hz;
+    const uint32_t tune_from = h->frequency_hz;
+    if (!h->bandwidth_applied_valid) {
+        const esp_err_t err = run_bandwidth_program(h, rf_hz, tune_from, next);
+        if (err != ESP_OK) {
+            if (h->streaming) {
+                h->state = ESP_RTL_SDR_STATE_FAULT;
+                h->streaming = false;
+                h->pause_resubmit = true;
+                set_error_unlocked(h, ESP_RTL_SDR_ERR_FAULT);
+                return ESP_RTL_SDR_ERR_FAULT;
+            }
+            return err;
+        }
+    } else {
+        esp_err_t write_error = ESP_OK;
+        const auto outcome = rtl_bandwidth_commit(previous, next,
+            [&](const MeasuredTunerBandwidthPlan &plan, bool applying_next) {
+                const esp_err_t err = run_bandwidth_program(
+                    h, applying_next ? rf_hz : previous_rf,
+                    applying_next ? tune_from : rf_hz, plan);
+                if (applying_next) write_error = err;
+                return err;
+            });
+        if (outcome == RtlBandwidthCommitResult::Fault) {
+            h->state = ESP_RTL_SDR_STATE_FAULT;
+            h->streaming = false;
+            h->pause_resubmit = true;
+            set_error_unlocked(h, ESP_RTL_SDR_ERR_FAULT);
+            return ESP_RTL_SDR_ERR_FAULT;
+        }
+        if (outcome == RtlBandwidthCommitResult::RolledBack) {
+            set_error_unlocked(h, write_error);
+            return write_error;
+        }
+    }
+    h->bandwidth_applied = next;
+    h->bandwidth_applied_rf_hz = rf_hz;
+    h->bandwidth_applied_valid = true;
+    set_error_unlocked(h, ESP_OK);
+    return ESP_OK;
+}
+
+static uint32_t frontend_rf_hz(const esp_rtl_sdr_handle *h)
+{
+    return h->frequency_hz != 0 ? h->frequency_hz : h->preferred_frequency_hz;
+}
+
+static esp_err_t run_bias_gpio_records(esp_rtl_sdr_handle *h, bool enable)
+{
+    const RtlControlRecord records[] = {
+        {0x3004, 0x0210, 0x40, 1, {0x06}},
+        {0x3003, 0x0210, 0x40, 1, {0x19}},
+        {0x3001, 0x0210, 0x40, 1, {static_cast<uint8_t>(enable ? 0x19 : 0x18)}},
+    };
+    return run_records(h, records, std::size(records));
+}
+
+static esp_err_t rsp_control(esp_rtl_sdr_handle *h, uint8_t cmd, uint16_t value=0, uint16_t index=0)
+{
+    const auto err = ctrl_submit(h, 0x40, cmd, value, index, nullptr, 0, false);
+    if (err != ESP_OK) RTL_LOGE(h, "RSP1 command %02x value %04x failed: %s", cmd, value, esp_err_to_name(err));
+    return err;
+}
+
+static auto rsp_write(esp_rtl_sdr_handle *h)
+{
+    return [h](unsigned reg, unsigned value) {
+        return rsp_control(h, 0x41, reg | ((value & 255) << 8), value >> 8);
+    };
+}
+
+static esp_err_t rsp_tune(esp_rtl_sdr_handle *h, unsigned hz, unsigned rate)
+{
+    RTL_LOGI(h,"RSP1 RF=%u route=%c GPIO=%04x",hz,h->rsp_legacy?'B':'A',rsp1::route(hz,h->rsp_legacy));
+    return rsp1::tune(hz,h->freq_correction_ppm,rate,rsp_write(h),h->rsp_legacy,
+                      [](){ vTaskDelay(pdMS_TO_TICKS(1)+1); });
+}
+
+static esp_err_t rsp_init(esp_rtl_sdr_handle *h, unsigned hz, unsigned rate)
+{
+    h->rsp_converter = {};
+    h->rsp_warmup = 12; // Previous stream may still be buffered in the Mirics FIFO.
+    h->rsp_gaps = 0;
+    auto write = rsp_write(h);
+    esp_err_t err = rsp_control(h, 0x45);
+    if (!err) err = rsp1::adc(rate, rsp1::route(hz,h->rsp_legacy), write);
+    if (!err) err = rsp_tune(h,hz,rate);
+    if (!err) err = rsp1::gain(-1,write);
+    // ESP-IDF claims the alternate endpoints locally. Select them on the device too.
+    if (!err) err = ctrl_submit(h, 0x01, 11, 3, 0, nullptr, 0, false);
+    RTL_LOGI(h, "RSP1 alt=3 bulk=81 ADC=%u output=%u RF=%u init=%s",
+             rate*rsp1::factor(rate), rate, hz, esp_err_to_name(err));
+    return err;
+}
+
+static void run_cleanup_best_effort(esp_rtl_sdr_handle *h)
+{
+    if (h && h->profile == RtlProfileId::Rsp1) {
+        RTL_LOGI(h, "RSP1 stop: counter discontinuities=%u", h->rsp_gaps.load());
+        (void)rsp_control(h, 0x45);
+        (void)rsp_write(h)(3,0x10000);
+        (void)ctrl_submit(h, 0x01, 11, 0, 0, nullptr, 0, false);
+        return;
+    }
+    if (h == nullptr) {
+        return;
+    }
+    if ((h->device_caps & ESP_RTL_SDR_CAP_BIAS_TEE) != 0) {
+        (void)run_bias_gpio_records(h, false);
+    }
+    if (h->profile == RtlProfileId::BlogV3 || h->profile == RtlProfileId::BlogV4L) {
+        return;
+    }
+    if (h->profile != RtlProfileId::BlogV4) return;
+    for (const auto &rec : kRtlCleanupTransfers) {
+        (void)run_record(h, rec, true);
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Bulk + ring                                                                */
+/* -------------------------------------------------------------------------- */
+
+/* Defined below; bulk_cb's read-only fast path fills the ring directly. */
+static void pull_ring_push(esp_rtl_sdr_handle *h, const uint8_t *data, size_t bytes);
+
+static void bulk_cb(usb_transfer_t *xfer)
+{
+    auto *h = static_cast<esp_rtl_sdr_handle *>(xfer->context);
+    if (h == nullptr) {
+        return;
+    }
+
+    h->usb_xfer_count++;
+    if (xfer->status == USB_TRANSFER_STATUS_TIMED_OUT) {
+        h->usb_timeouts++;
+        h->usb_xfer_errors++;
+    } else if (xfer->status != USB_TRANSFER_STATUS_COMPLETED &&
+               xfer->status != USB_TRANSFER_STATUS_CANCELED) {
+        h->usb_xfer_errors++;
+    }
+
+    if (xfer->status == USB_TRANSFER_STATUS_COMPLETED && xfer->actual_num_bytes > 0 &&
+        h->streaming && !h->pause_resubmit && !h->device_gone) {
+        /* Read-only delivery: copy straight from the URB into the ring.
+         *
+         * This used to take an IqSlot, memcpy URB -> slot, populate slot
+         * metadata, then push slot -> ring and immediately recycle the
+         * slot. In READ mode none of that metadata is ever read - it exists
+         * for the callback delivery path - so the slot was a pure extra
+         * copy plus two queue operations per block, in a context that must
+         * stay short.
+         *
+         * Ownership: pull_ring_push() copies out of xfer->data_buffer and
+         * returns before the URB is resubmitted below, so the controller
+         * cannot overwrite the buffer while anything still reads it. This
+         * is one copy fewer, not zero-copy, which is the honest trade -
+         * handing the URB buffer itself onward would require ownership
+         * tracking the driver does not have.
+         *
+         * Delivery modes that use the callback are untouched and still go
+         * through the slot path. */
+        if (h->pull_buf != nullptr &&
+            esp_rtl_sdr_delivery_mode_uses_read(h->cfg.delivery_mode) &&
+            !esp_rtl_sdr_delivery_mode_uses_callback_iq(h->cfg.delivery_mode)) {
+            size_t n = static_cast<size_t>(xfer->actual_num_bytes);
+            if (h->profile == RtlProfileId::Rsp1) {
+                unsigned gaps = 0;
+                const unsigned blocks = n / 1024;
+                const unsigned skip = blocks < h->rsp_warmup ? blocks : h->rsp_warmup;
+                h->rsp_warmup -= skip;
+                auto *src = xfer->data_buffer + skip * 1024;
+                n = h->rsp_converter.run(src,n-skip*1024,h->sample_rate_sps,gaps);
+                if (gaps) h->rsp_gaps.fetch_add(gaps,std::memory_order_relaxed);
+                if (n) pull_ring_push(h, src, n);
+            } else if (n) {
+                pull_ring_push(h, xfer->data_buffer, n);
+            }
+            h->metrics.bytes_total += n;
+            h->metrics.blocks_total++;
+            h->last_xfer_timestamp_us = esp_timer_get_time();
+            h->ep_recoveries_at_data = h->ep_recoveries;
+            if (static_cast<size_t>(xfer->actual_num_bytes) != static_cast<size_t>(h->bulk_len)) {
+                h->metrics.short_transfers++;
+            }
+            if (h->streaming && !h->pause_resubmit && !h->device_gone) {
+                const esp_err_t rs = usb_host_transfer_submit(xfer);
+                if (rs != ESP_OK) {
+                    RTL_LOGW(h, "bulk resubmit failed: %s; scheduling EP recovery",
+                             esp_err_to_name(rs));
+                    h->ep_stall_recover = true;
+                    if (h->live_urbs > 0) {
+                        h->live_urbs--;
+                    }
+                    xSemaphoreGive(h->bulk_done_sem);
+                }
+            } else if (h->live_urbs > 0) {
+                h->live_urbs--;
+                xSemaphoreGive(h->bulk_done_sem);
+            }
+            return;
+        }
+        IqSlot *slot = nullptr;
+        if (h->free_q != nullptr && xQueueReceive(h->free_q, &slot, 0) == pdTRUE && slot != nullptr) {
+            const size_t n = static_cast<size_t>(xfer->actual_num_bytes);
+            const size_t copy = (n <= slot->capacity) ? n : slot->capacity;
+            std::memcpy(slot->data, xfer->data_buffer, copy);
+            slot->bytes = copy;
+            slot->sequence = ++h->iq_sequence;
+            slot->frequency_hz = h->frequency_hz;
+            slot->sample_rate_sps = h->sample_rate_sps;
+            slot->host_timestamp_us = esp_timer_get_time();
+            slot->device_id = h->logical_index;
+            slot->gain_tenth_db = h->gain_tenth_db;
+            slot->bandwidth_hz = h->sample_rate_sps;
+            slot->flags = 0;
+            if (n != static_cast<size_t>(h->bulk_len)) {
+                slot->flags |= ESP_RTL_SDR_IQ_FLAG_SHORT_TRANSFER;
+                h->metrics.short_transfers++;
+            }
+            h->last_xfer_timestamp_us = slot->host_timestamp_us;
+            h->ep_recoveries_at_data = h->ep_recoveries;
+
+            /* Read-only delivery: fill the pull ring here and recycle the
+             * slot immediately, instead of routing it through filled_q and
+             * the delivery task.
+             *
+             * DELIVERY_READ never invoked the IQ callback, but the delivery
+             * task still ran for every block: pop from filled_q, take the
+             * handle lock, compute health, memcpy into the pull ring, push
+             * the slot back to free_q. So a byte was copied three times
+             * (URB -> slot, slot -> pull ring, pull ring -> caller) and
+             * crossed two queues and a mutex before the application saw it.
+             * At three receivers and 14.4 MB/s that is ~43 MB/s of memcpy
+             * on a 360 MHz core plus per-block scheduling, which is where
+             * the aggregate stalled around 8 MB/s while two receivers ran
+             * 9.9 MB/s clean.
+             *
+             * This path drops one copy, both queue round trips and the
+             * delivery-task wakeup. Modes that use the callback are
+             * untouched - they still need the slot delivered on a task,
+             * because a callback must not run in this context. */
+            if (esp_rtl_sdr_delivery_mode_uses_read(h->cfg.delivery_mode) &&
+                !esp_rtl_sdr_delivery_mode_uses_callback_iq(h->cfg.delivery_mode) &&
+                h->pull_buf != nullptr) {
+                pull_ring_push(h, slot->data, slot->bytes);
+                h->metrics.bytes_total += slot->bytes;
+                h->metrics.blocks_total++;
+                (void)xQueueSend(h->free_q, &slot, 0);
+                if (h->streaming && !h->pause_resubmit && !h->device_gone) {
+                    esp_err_t rs = usb_host_transfer_submit(xfer);
+                    if (rs != ESP_OK) {
+                        RTL_LOGW(h, "bulk resubmit failed: %s; scheduling EP recovery",
+                                 esp_err_to_name(rs));
+                        h->ep_stall_recover = true;
+                        if (h->live_urbs > 0) {
+                            h->live_urbs--;
+                        }
+                        xSemaphoreGive(h->bulk_done_sem);
+                    }
+                } else if (h->live_urbs > 0) {
+                    h->live_urbs--;
+                    xSemaphoreGive(h->bulk_done_sem);
+                }
+                return;
+            }
+            if (h->filled_q != nullptr) {
+                const UBaseType_t waiting = uxQueueMessagesWaiting(h->filled_q);
+                if (static_cast<uint32_t>(waiting) + 1u > h->queue_high_water) {
+                    h->queue_high_water = static_cast<uint32_t>(waiting) + 1u;
+                }
+            }
+            if (xQueueSend(h->filled_q, &slot, 0) != pdTRUE) {
+                (void)xQueueSend(h->free_q, &slot, 0);
+                h->metrics.overruns++;
+                slot->flags |= ESP_RTL_SDR_IQ_FLAG_OVERRUN;
+            } else {
+                h->metrics.bytes_total += copy;
+                h->metrics.blocks_total++;
+                if (copy > 0) {
+                    uint8_t mn = 255, mx = 0;
+                    for (size_t i = 0; i < copy; i += 64) {
+                        const uint8_t v = slot->data[i];
+                        if (v < mn) {
+                            mn = v;
+                        }
+                        if (v > mx) {
+                            mx = v;
+                        }
+                    }
+                    if (h->metrics.blocks_total == 1) {
+                        h->metrics.sample_min = mn;
+                        h->metrics.sample_max = mx;
+                    } else {
+                        if (mn < h->metrics.sample_min) {
+                            h->metrics.sample_min = mn;
+                        }
+                        if (mx > h->metrics.sample_max) {
+                            h->metrics.sample_max = mx;
+                        }
+                    }
+                }
+            }
+        } else {
+            /* No free IqSlot. One BLOCK lost - the legacy counter adds 1
+             * here and a byte count elsewhere, which is what made it
+             * uninterpretable. */
+            h->metrics.overruns++;
+            h->metrics.consumer_drops++;
+            h->metrics.slot_starve_blocks++;
+        }
+    } else if (xfer->status != USB_TRANSFER_STATUS_CANCELED &&
+               xfer->status != USB_TRANSFER_STATUS_COMPLETED) {
+        RTL_LOGW(h, "bulk status=%d bytes=%d", xfer->status, xfer->actual_num_bytes);
+    }
+
+    /* Resubmit only while streaming and not draining for stop/retune. */
+    if (h->streaming && !h->pause_resubmit && !h->device_gone) {
+        esp_err_t ret = usb_host_transfer_submit(xfer);
+        if (ret != ESP_OK) {
+            /* A bulk transfer error halts the endpoint, and every later
+             * submit on that pipe then fails. Killing the stream here made a
+             * single error permanent: all bulk_num URBs share h->streaming,
+             * so one failed resubmit retired every one of them and the device
+             * went silent while still reporting STATE_STREAMING.
+             *
+             * That is rare with one dongle and common with two, because they
+             * share a bus. It is what stalled the second receiver at a fixed
+             * byte count with usb_errors=1 and drops=0.
+             *
+             * Ask the delivery task to clear the endpoint and resubmit
+             * instead. usb_host_endpoint_clear() must not be called from this
+             * callback - it runs on the USB client task. */
+            RTL_LOGW(h, "bulk resubmit failed: %s; scheduling EP recovery",
+                     esp_err_to_name(ret));
+            h->ep_stall_recover = true;
+            if (h->live_urbs > 0) {
+                h->live_urbs--;
+            }
+            xSemaphoreGive(h->bulk_done_sem);
+        }
+        /* still in flight after successful resubmit */
+    } else {
+        if (h->live_urbs > 0) {
+            h->live_urbs--;
+        }
+        xSemaphoreGive(h->bulk_done_sem);
+    }
+}
+
+/**
+ * Poll live_urbs after pause_resubmit / streaming=false is set.
+ * If still live after poll_ms, halt/flush/clear the bulk IN endpoint and poll
+ * again for flush_poll_ms. Does not force the counter and does not free the pool.
+ * @return true if live_urbs == 0 when finished.
+ */
+static bool drain_live_urbs(esp_rtl_sdr_handle *h, uint32_t poll_ms, uint32_t flush_poll_ms)
+{
+    if (h == nullptr) {
+        return true;
+    }
+    if (poll_ms > 0 && h->live_urbs > 0) {
+        const TickType_t start = xTaskGetTickCount();
+        const TickType_t wait = pdMS_TO_TICKS(poll_ms);
+        while (h->live_urbs > 0 && (xTaskGetTickCount() - start) < wait) {
+            vTaskDelay(pdMS_TO_TICKS(2));
+        }
+    }
+    if (h->live_urbs > 0 && h->dev != nullptr) {
+        usb_host_endpoint_halt(h->dev, ESP_RTL_SDR_BULK_EP_IN);
+        usb_host_endpoint_flush(h->dev, ESP_RTL_SDR_BULK_EP_IN);
+        usb_host_endpoint_clear(h->dev, ESP_RTL_SDR_BULK_EP_IN);
+        if (flush_poll_ms > 0) {
+            const TickType_t start2 = xTaskGetTickCount();
+            const TickType_t wait2 = pdMS_TO_TICKS(flush_poll_ms);
+            while (h->live_urbs > 0 && (xTaskGetTickCount() - start2) < wait2) {
+                vTaskDelay(pdMS_TO_TICKS(2));
+            }
+        }
+    }
+    return h->live_urbs == 0;
+}
+
+/** Pause bulk IN and drain live URBs so EP0 is safe (retune / gain / bias). */
+static bool bulk_pause_and_drain(esp_rtl_sdr_handle *h)
+{
+    if (h == nullptr || !h->streaming) {
+        return true;
+    }
+    h->pause_resubmit = true;
+    const bool drained = drain_live_urbs(h, 800, 300);
+    if (!drained) {
+        ESP_LOGW(TAG, "bulk pause timeout live_urbs=%u; defer EP0/resume",
+                 static_cast<unsigned>(h->live_urbs));
+    }
+    return drained;
+}
+
+/** Resume multi-URB bulk IN after a paused EP0 window. */
+static void bulk_resume(esp_rtl_sdr_handle *h)
+{
+    if (h == nullptr) {
+        return;
+    }
+    h->pause_resubmit = false;
+    if (!h->streaming || h->bulk == nullptr) {
+        return;
+    }
+    h->live_urbs = 0;
+    for (uint32_t i = 0; i < h->bulk_num; ++i) {
+        if (h->bulk[i] == nullptr) {
+            continue;
+        }
+        h->bulk[i]->device_handle = h->dev;
+        h->bulk[i]->bEndpointAddress = ESP_RTL_SDR_BULK_EP_IN;
+        h->bulk[i]->num_bytes = h->bulk_len;
+        h->bulk[i]->callback = bulk_cb;
+        h->bulk[i]->context = h;
+        if (usb_host_transfer_submit(h->bulk[i]) == ESP_OK) {
+            h->live_urbs++;
+        }
+    }
+}
+
+/**
+ * Clear a halted bulk IN endpoint and put the URBs back in flight.
+ *
+ * Must run on a task, never on the USB client task: usb_host_endpoint_clear()
+ * is not callable from a transfer callback. The delivery task already does
+ * EP0 work for this reason, so it owns this too.
+ *
+ * Gives up after kEpRecoverAttempts consecutive tries with no data in
+ * between, so a genuinely unplugged or wedged device surfaces as a stopped
+ * stream rather than looping here forever.
+ */
+static constexpr uint32_t kEpRecoverAttempts = 8;
+
+static void bulk_recover_stall(esp_rtl_sdr_handle *h)
+{
+    if (h == nullptr || h->bulk == nullptr) {
+        return;
+    }
+    h->ep_stall_recover = false;
+    if (h->ep_recoveries - h->ep_recoveries_at_data >= kEpRecoverAttempts) {
+        RTL_LOGE(h, "bulk EP recovery failed %u times with no data; stopping",
+                 static_cast<unsigned>(kEpRecoverAttempts));
+        h->streaming = false;
+        return;
+    }
+    h->ep_recoveries++;
+    h->pause_resubmit = true;
+    (void)drain_live_urbs(h, 100, 100);
+    if (h->dev != nullptr) {
+        usb_host_endpoint_halt(h->dev, ESP_RTL_SDR_BULK_EP_IN);
+        usb_host_endpoint_flush(h->dev, ESP_RTL_SDR_BULK_EP_IN);
+        usb_host_endpoint_clear(h->dev, ESP_RTL_SDR_BULK_EP_IN);
+    }
+    bulk_resume(h);
+    RTL_LOGW(h, "bulk EP recovered (attempt %u, live_urbs=%u)",
+             static_cast<unsigned>(h->ep_recoveries),
+             static_cast<unsigned>(h->live_urbs));
+}
+
+/**
+ * Drain outstanding bulks (no resubmit), apply LO, resubmit.
+ * Must NOT run on the USB client/host lib tasks (blocks; does EP0).
+ * Safe from delivery task or app tasks. Coalesces: if pending changes mid-apply,
+ * leaves the newer pending_retune_hz set for another pass.
+ */
+static esp_err_t apply_pending_retune(esp_rtl_sdr_handle *h)
+{
+    if (h == nullptr || !h->streaming) {
+        return ESP_RTL_SDR_ERR_NOT_STREAMING;
+    }
+    const uint32_t freq = h->pending_retune_hz;
+    if (freq == 0) {
+        return ESP_OK;
+    }
+    if (h->ep0_sideband_busy.exchange(true)) {
+        return ESP_OK; /* another apply in flight; pending remains */
+    }
+    h->retune_busy = true;
+
+    /* Phase timing for the hot retune.
+     *
+     * A retune blanks the stream, so its cost is paid directly in lost
+     * samples: the scanning receiver runs at ~48% duty against a 366 ms
+     * hop because each retune takes ~188 ms. Nobody had measured which
+     * phase that is. */
+    const int64_t t_rt0 = esp_timer_get_time();
+    int64_t t_drained = t_rt0, t_tuned = t_rt0, t_frontend = t_rt0;
+
+    if (!bulk_pause_and_drain(h)) {
+        h->retune_busy = false;
+        h->ep0_sideband_busy = false;
+        return ESP_RTL_SDR_ERR_TIMEOUT;
+    }
+
+    if (!h->streaming) {
+        h->pause_resubmit = false;
+        if (h->pending_retune_hz == freq) {
+            h->pending_retune_hz = 0;
+        }
+        h->retune_busy = false;
+        h->ep0_sideband_busy = false;
+        return ESP_RTL_SDR_ERR_NOT_STREAMING;
+    }
+
+    /* Use latest pending if a newer retune arrived while draining. */
+    const uint32_t tune_hz =
+        (h->pending_retune_hz != 0) ? h->pending_retune_hz : freq;
+
+    t_drained = esp_timer_get_time();
+    h->frontend_applied_valid = false;
+    esp_err_t err = ESP_OK;
+    const uint32_t requested_width = h->bandwidth_requested_hz;
+    uint32_t applied_width = requested_width;
+    const bool measured_bw = h->sample_rate_sps == ESP_RTL_SDR_RATE_2400K &&
+        measured_tuner_bandwidth_count(h->profile, tune_hz, hf_direct_route(h, tune_hz)) != 0 &&
+        (rtl_profile_demod_if_restore_hz(h->profile) == 0 || h->bandwidth_applied_valid ||
+         h->pending_bandwidth);
+    if (h->profile == RtlProfileId::Rsp1) {
+        err = rsp_tune(h,tune_hz,h->sample_rate_sps);
+    } else if (measured_bw) {
+        MeasuredTunerBandwidthPlan requested{};
+        if (!measured_tuner_bandwidth_plan(h->profile, tune_hz, applied_width, &requested,
+                                           hf_direct_route(h, tune_hz))) {
+            applied_width = 0; /* width from a different route class */
+        }
+        err = apply_bandwidth_transaction(h, tune_hz, applied_width);
+    } else {
+        err = run_profile_tune(h, tune_hz, h->frequency_hz);
+        if (err == ESP_OK) err = run_band_frontend(h, tune_hz);
+    }
+    t_tuned = esp_timer_get_time();
+    t_frontend = esp_timer_get_time();
+    if (err == ESP_OK) {
+        h->frequency_hz = tune_hz;
+        h->metrics.frequency_hz = tune_hz;
+        h->preferred_frequency_hz = tune_hz;
+        if (measured_bw) {
+            if (h->bandwidth_requested_hz == requested_width) {
+                h->bandwidth_requested_hz = applied_width;
+                h->pending_bandwidth = false;
+            }
+        } else {
+            h->bandwidth_applied_valid = false;
+            h->bandwidth_requested_hz = 0;
+            h->pending_bandwidth = false;
+        }
+        if (rtl_profile_uses_v3_direct_sampling(h->profile, tune_hz)) {
+            /* The tuner is bypassed in V3/Nooelec Q-branch mode. */
+            h->pending_gain = false;
+            h->pending_gain_mode = false;
+        }
+        if (h->pending_retune_hz == tune_hz) {
+            h->pending_retune_hz = 0;
+        }
+        ESP_LOGI(TAG, "hot retune applied rf=%u Hz tuner=%u Hz direct=%d",
+                 static_cast<unsigned>(tune_hz),
+                 static_cast<unsigned>(rtl_profile_tuner_frequency_hz(
+                     h->profile, tune_hz, hf_direct_route(h, tune_hz))),
+                 rtl_profile_uses_v3_direct_sampling(h->profile, tune_hz) ? 1 : 0);
+    } else {
+        ESP_LOGW(TAG, "hot retune EP0 failed: %s (tune/route may be partially applied)",
+                 esp_rtl_sdr_err_to_name(err));
+        if (measured_bw && h->bandwidth_requested_hz == requested_width) {
+            h->pending_bandwidth = false; /* failed bundled request; do not apply at old RF */
+        }
+        if (h->pending_retune_hz == tune_hz) {
+            h->pending_retune_hz = 0;
+        }
+    }
+
+    if (h->state != ESP_RTL_SDR_STATE_FAULT) bulk_resume(h);
+    const int64_t t_resumed = esp_timer_get_time();
+    RTL_LOGD(h, "retune phases us: drain=%lld tune=%lld frontend=%lld resume=%lld total=%lld",
+             (long long)(t_drained - t_rt0), (long long)(t_tuned - t_drained),
+             (long long)(t_frontend - t_tuned), (long long)(t_resumed - t_frontend),
+             (long long)(t_resumed - t_rt0));
+
+    h->retune_busy = false;
+    h->ep0_sideband_busy = false;
+
+    if (err == ESP_OK) {
+        esp_rtl_sdr_event_cb_t cb = h->cfg.event_cb;
+        void *ctx = h->cfg.event_ctx;
+        if (cb != nullptr) {
+            uint32_t f = h->frequency_hz;
+            emit_after_unlock(h, ESP_RTL_SDR_EVT_RETUNED, &f, cb, ctx);
+        }
+    }
+    return err;
+}
+
+static size_t pull_ring_used(const esp_rtl_sdr_handle *h)
+{
+    const size_t w = h->pull_w.load(std::memory_order_acquire);
+    const size_t r = h->pull_r.load(std::memory_order_acquire);
+    return (w >= r) ? (w - r) : (h->pull_cap - r + w);
+}
+
+static size_t pull_ring_space(const esp_rtl_sdr_handle *h)
+{
+    /* -1: one slot stays empty so w == r means empty, never full. */
+    return h->pull_cap - 1 - pull_ring_used(h);
+}
+
+static void pull_ring_push(esp_rtl_sdr_handle *h, const uint8_t *data, size_t bytes)
+{
+    if (h == nullptr || h->pull_buf == nullptr || data == nullptr || bytes == 0) {
+        return;
+    }
+    /* Runs in the USB completion callback, which ESP-IDF invokes from
+     * usb_host_client_handle_events(). Blocking here stops that client's
+     * other USB events being serviced, so this path takes no lock at all.
+     *
+     * It previously waited up to 5 ms for pull_mux and silently discarded
+     * the block on timeout - the most expensive possible way to lose data,
+     * after the callback had already copied it.
+     *
+     * Overrun policy changed with the lock removal: the producer used to
+     * drop the OLDEST bytes, which meant writing pull_r and made the ring
+     * multi-writer. It now refuses the newest instead, leaving pull_r to
+     * the consumer alone. Both are counted the same way. */
+    const size_t space = pull_ring_space(h);
+    size_t n = (bytes < space) ? bytes : space;
+    n &= ~(size_t)1;                    /* keep CU8 I/Q pairs together */
+    if (n < bytes) {
+        const size_t lost = bytes - n;
+        h->metrics.consumer_drops += static_cast<uint32_t>(lost);
+        h->metrics.ring_overrun_bytes += lost;
+        h->metrics.ring_overrun_blocks++;
+    }
+    if (n == 0) {
+        return;
+    }
+
+    const size_t w = h->pull_w.load(std::memory_order_relaxed);
+    const size_t first = h->pull_cap - w;
+    if (n <= first) {
+        std::memcpy(h->pull_buf + w, data, n);
+    } else {
+        std::memcpy(h->pull_buf + w, data, first);
+        std::memcpy(h->pull_buf, data + first, n - first);
+    }
+    /* Release: the copy above must be visible before the reader sees the
+     * advanced write index. */
+    h->pull_w.store((w + n) % h->pull_cap, std::memory_order_release);
+
+    const size_t used = pull_ring_used(h);
+    if (used > h->metrics.ring_high_water) {
+        h->metrics.ring_high_water = static_cast<uint32_t>(used);
+    }
+    if (h->pull_sem != nullptr) {
+        xSemaphoreGive(h->pull_sem);
+    }
+}
+
+static void pull_ring_reset(esp_rtl_sdr_handle *h)
+{
+    if (h == nullptr || h->pull_mux == nullptr) {
+        return;
+    }
+    if (xSemaphoreTake(h->pull_mux, pdMS_TO_TICKS(50)) == pdTRUE) {
+        /* Callers must guarantee no producer is in flight: either before the
+         * bulk pool is allocated, or after it has been freed. The mutex no
+         * longer provides that - the USB callback does not take it. */
+        h->pull_r.store(0, std::memory_order_relaxed);
+        h->pull_w.store(0, std::memory_order_relaxed);
+        xSemaphoreGive(h->pull_mux);
+    }
+    if (h->pull_sem != nullptr) {
+        while (xSemaphoreTake(h->pull_sem, 0) == pdTRUE) {
+        }
+    }
+}
+
+/** Tear down pull ring under handle lock (or during uninstall). Fail-closed. */
+static void destroy_pull_ring_unlocked(esp_rtl_sdr_handle *h)
+{
+    if (h == nullptr) {
+        return;
+    }
+    if (h->pull_buf != nullptr) {
+        free(h->pull_buf);
+        h->pull_buf = nullptr;
+    }
+    h->pull_cap = 0;
+    h->pull_r.store(0, std::memory_order_relaxed);
+    h->pull_w.store(0, std::memory_order_relaxed);
+    if (h->pull_mux != nullptr) {
+        vSemaphoreDelete(h->pull_mux);
+        h->pull_mux = nullptr;
+    }
+    if (h->pull_sem != nullptr) {
+        vSemaphoreDelete(h->pull_sem);
+        h->pull_sem = nullptr;
+    }
+}
+
+static constexpr size_t kPullRingAutoMin = 64u * 1024u;  /* Tab5 no-PSRAM L4 */
+static constexpr size_t kPullRingAutoMax = 512u * 1024u;
+static constexpr size_t kPullRingAutoFloor = 96000u * 2u; /* ~0.2 s @ 960 kS/s CU8 */
+
+static size_t pull_ring_auto_prefer(const esp_rtl_sdr_handle *h)
+{
+    size_t need = h->cfg.transfer_bytes * h->cfg.transfer_count * 4u;
+    if (need < kPullRingAutoFloor) {
+        need = kPullRingAutoFloor;
+    }
+    if (need > kPullRingAutoMax) {
+        need = kPullRingAutoMax;
+    }
+    return need & ~size_t{1};
+}
+
+static uint8_t *malloc_pull_buf(size_t need)
+{
+    uint8_t *buf = static_cast<uint8_t *>(
+        heap_caps_malloc(need, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (buf == nullptr) {
+        buf = static_cast<uint8_t *>(
+            heap_caps_malloc(need, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    }
+    return buf;
+}
+
+/**
+ * Lazy pull-ring init. Serialized on the handle API lock so delivery_task and
+ * esp_rtl_sdr_read cannot race a double-alloc or leave a half-initialized ring.
+ *
+ * Auto size prefers ~4× URB (min ~192 KiB). If that cannot allocate (typical
+ * Tab5-class board with no PSRAM), shrink to the largest even internal block
+ * down to 64 KiB so default drop-in still works. Explicit pull_ring_bytes
+ * stays fail-closed (NO_MEM, no shrink).
+ */
+static esp_err_t ensure_pull_ring(esp_rtl_sdr_handle *h)
+{
+    if (h == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    HandleLock lk(h);
+    if (!lk.ok()) {
+        return ESP_RTL_SDR_ERR_TIMEOUT;
+    }
+
+    if (h->pull_buf != nullptr && h->pull_cap > 0 && h->pull_mux != nullptr &&
+        h->pull_sem != nullptr) {
+        return ESP_OK;
+    }
+    /* Incomplete prior attempt must not satisfy a false success path. */
+    if (h->pull_buf != nullptr || h->pull_mux != nullptr || h->pull_sem != nullptr ||
+        h->pull_cap != 0) {
+        destroy_pull_ring_unlocked(h);
+    }
+
+    const bool auto_size = (h->cfg.pull_ring_bytes == 0);
+    size_t need = auto_size ? pull_ring_auto_prefer(h) : h->cfg.pull_ring_bytes;
+    need &= ~size_t{1};
+    if (need < 2u) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    const size_t prefer = need;
+    uint8_t *buf = malloc_pull_buf(need);
+    if (buf == nullptr && auto_size) {
+        size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL |
+                                                          MALLOC_CAP_8BIT);
+        const size_t slack = 32u * 1024u;
+        if (largest > slack) {
+            largest -= slack;
+        } else {
+            largest = 0;
+        }
+        largest &= ~size_t{1};
+        static const size_t kLadder[] = {128u * 1024u, 96u * 1024u, kPullRingAutoMin};
+        size_t try_sz = largest;
+        if (try_sz > prefer) {
+            try_sz = prefer;
+        }
+        if (try_sz < kPullRingAutoMin) {
+            try_sz = kPullRingAutoMin;
+        }
+        buf = malloc_pull_buf(try_sz);
+        if (buf == nullptr) {
+            for (size_t i = 0; i < sizeof(kLadder) / sizeof(kLadder[0]); ++i) {
+                if (kLadder[i] >= try_sz && try_sz != kPullRingAutoMin) {
+                    continue;
+                }
+                buf = malloc_pull_buf(kLadder[i]);
+                if (buf != nullptr) {
+                    try_sz = kLadder[i];
+                    break;
+                }
+            }
+        }
+        if (buf != nullptr) {
+            ESP_LOGW(TAG, "pull ring auto shrunk %u -> %u (heap)",
+                     static_cast<unsigned>(prefer), static_cast<unsigned>(try_sz));
+            need = try_sz;
+        }
+    }
+    if (buf == nullptr) {
+        return ESP_ERR_NO_MEM;
+    }
+    ESP_LOGI(TAG, "pull ring %u bytes auto=%d", static_cast<unsigned>(need),
+             auto_size ? 1 : 0);
+
+    SemaphoreHandle_t mux = xSemaphoreCreateMutex();
+    SemaphoreHandle_t sem = xSemaphoreCreateBinary();
+    if (mux == nullptr || sem == nullptr) {
+        if (mux != nullptr) {
+            vSemaphoreDelete(mux);
+        }
+        if (sem != nullptr) {
+            vSemaphoreDelete(sem);
+        }
+        free(buf);
+        return ESP_ERR_NO_MEM;
+    }
+
+    /* Publish fully-formed ring only after all pieces exist. */
+    h->pull_buf = buf;
+    h->pull_cap = need;
+    h->pull_r.store(0, std::memory_order_relaxed);
+    h->pull_w.store(0, std::memory_order_relaxed);
+    /* pull_mux is retained for ABI/struct stability but is no longer taken
+     * on either hot path; the ring is SPSC and lock-free. */
+    h->pull_mux = mux;
+    h->pull_sem = sem;
+    return ESP_OK;
+}
+
+static void fill_health_info(const esp_rtl_sdr_handle *h, esp_rtl_sdr_health_info_t *out);
+static esp_err_t apply_pending_sideband_ep0(esp_rtl_sdr_handle *h);
+
+/** Emit EVT_HEALTH on overall change, or every N IQ blocks while streaming.
+ *  See docs/RUNTIME_CONSTANTS.md — apps may poll get_health() at any rate. */
+static constexpr uint32_t kHealthPeriodBlocks = 48;
+
+static void delivery_task_fn(void *arg)
+{
+    auto *h = static_cast<esp_rtl_sdr_handle *>(arg);
+    while (h->tasks_run) {
+        /* A halted bulk IN endpoint can only be cleared from a task. */
+        if (h->streaming && h->ep_stall_recover && !h->pause_resubmit &&
+            !h->retune_busy && !h->ep0_sideband_busy) {
+            bulk_recover_stall(h);
+        }
+        /* Async EP0 off the USB client task (retune first, then gain/bias). */
+        if (h->streaming && h->pending_retune_hz != 0 && !h->retune_busy &&
+            !h->ep0_sideband_busy) {
+            (void)apply_pending_retune(h);
+        }
+        if (h->streaming && !h->retune_busy && !h->ep0_sideband_busy &&
+            (h->pending_gain || h->pending_bias || h->pending_gain_mode ||
+             h->pending_rtl_agc || h->pending_bandwidth)) {
+            (void)apply_pending_sideband_ep0(h);
+        }
+
+        IqSlot *slot = nullptr;
+        if (h->filled_q == nullptr) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+        if (xQueueReceive(h->filled_q, &slot, pdMS_TO_TICKS(50)) != pdTRUE || slot == nullptr) {
+            continue;
+        }
+        esp_rtl_sdr_iq_block_t block{};
+        block.data = slot->data;
+        block.bytes = slot->bytes;
+        block.sequence = slot->sequence;
+        block.frequency_hz = slot->frequency_hz;
+        block.sample_rate_sps = slot->sample_rate_sps;
+        block.host_timestamp_us = slot->host_timestamp_us;
+        block.device_id = slot->device_id;
+        block.gain_tenth_db = slot->gain_tenth_db;
+        block.bandwidth_hz = slot->bandwidth_hz;
+        block.flags = slot->flags;
+
+        esp_rtl_sdr_event_cb_t cb = nullptr;
+        void *ctx = nullptr;
+        esp_rtl_sdr_delivery_mode_t mode = ESP_RTL_SDR_DELIVERY_BOTH;
+        bool emit_health = false;
+        esp_rtl_sdr_health_info_t health{};
+        {
+            HandleLock lk(h, kQueryLockTicks);
+            if (lk.ok()) {
+                cb = h->cfg.event_cb;
+                ctx = h->cfg.event_ctx;
+                mode = h->cfg.delivery_mode;
+                h->health_emit_blocks++;
+                if (cb != nullptr && h->streaming) {
+                    fill_health_info(h, &health);
+                    const bool changed = (health.overall != h->last_emitted_health);
+                    const bool periodic =
+                        (h->health_emit_blocks % kHealthPeriodBlocks) == 0;
+                    if (changed || periodic) {
+                        h->last_emitted_health = health.overall;
+                        emit_health = true;
+                    }
+                }
+            }
+        }
+
+        /* Lazy pull ring: allocate only when mode uses read() and IQ arrives. */
+        if (esp_rtl_sdr_delivery_mode_uses_read(mode)) {
+            if (ensure_pull_ring(h) == ESP_OK) {
+                pull_ring_push(h, slot->data, slot->bytes);
+            } else {
+                HandleLock lk(h, kQueryLockTicks);
+                if (lk.ok()) {
+                    h->metrics.consumer_drops +=
+                        static_cast<uint32_t>(slot->bytes > 0 ? slot->bytes : 1);
+                }
+            }
+        }
+
+        if (cb != nullptr) {
+            if (esp_rtl_sdr_delivery_mode_uses_callback_iq(mode)) {
+                emit_after_unlock(h, ESP_RTL_SDR_EVT_IQ_BLOCK, &block, cb, ctx);
+            }
+            if (emit_health) {
+                emit_after_unlock(h, ESP_RTL_SDR_EVT_HEALTH, &health, cb, ctx);
+            }
+        }
+        (void)xQueueSend(h->free_q, &slot, portMAX_DELAY);
+    }
+    worker_task_exit(h);
+}
+
+static void free_bulk_pool(esp_rtl_sdr_handle *h)
+{
+    if (h == nullptr) {
+        return;
+    }
+    /* Never free usb_transfer_t while IDF DWC HCD may still own a bulk desc
+     * (Tab5 _buffer_parse_bulk assert: desc_status != SUCCESS). */
+    if (h->live_urbs > 0) {
+        ESP_LOGW(TAG, "free_bulk_pool refused: live_urbs=%u",
+                 static_cast<unsigned>(h->live_urbs));
+        return;
+    }
+    if (h->bulk != nullptr) {
+        for (uint32_t i = 0; i < h->bulk_num; ++i) {
+            if (h->bulk[i] != nullptr) {
+                usb_host_transfer_free(h->bulk[i]);
+                h->bulk[i] = nullptr;
+            }
+        }
+        free(h->bulk);
+        h->bulk = nullptr;
+    }
+    h->bulk_num = 0;
+}
+
+static esp_err_t alloc_bulk_pool(esp_rtl_sdr_handle *h, uint32_t num, uint32_t len)
+{
+    /* free_bulk_pool() refuses while live_urbs > 0, and this used to carry
+     * straight on and overwrite h->bulk with a fresh array - leaking the old
+     * array and every usb_transfer_t in it, then allocating a second full
+     * pool on top of the first.
+     *
+     * That is ~64 KiB of DMA-capable memory per restart at 4 x 16384, and it
+     * is not hypothetical: stop() deliberately skips free_bulk_pool when the
+     * drain times out, so exactly the case that leaves URBs live is the case
+     * that reached here. A few stop/start cycles then failed with
+     * ESP_ERR_NO_MEM and the receiver stayed dead while the others ran.
+     *
+     * A stop that timed out has usually completed its URBs by the time
+     * anything restarts the stream, so try to reclaim them first. If they
+     * really are still live, fail loudly rather than leak - the caller gets
+     * an error it can report instead of a receiver that silently never
+     * comes back. */
+    if (h->live_urbs > 0) {
+        (void)drain_live_urbs(h, 800, 300);
+    }
+    if (h->live_urbs > 0) {
+        ESP_LOGE(TAG, "alloc_bulk_pool: %u URBs still live; refusing to leak the pool",
+                 static_cast<unsigned>(h->live_urbs));
+        return ESP_ERR_INVALID_STATE;
+    }
+    free_bulk_pool(h);
+    if (h->bulk != nullptr) {
+        ESP_LOGE(TAG, "alloc_bulk_pool: previous pool not released");
+        return ESP_ERR_INVALID_STATE;
+    }
+    h->bulk = static_cast<usb_transfer_t **>(calloc(num, sizeof(usb_transfer_t *)));
+    if (h->bulk == nullptr) {
+        return ESP_ERR_NO_MEM;
+    }
+    h->bulk_num = num;
+    h->bulk_len = len;
+    for (uint32_t i = 0; i < num; ++i) {
+        esp_err_t ret = usb_host_transfer_alloc(len, 0, &h->bulk[i]);
+        if (ret != ESP_OK) {
+            RTL_LOGE(h, "USB bulk buffer %u/%u (%u bytes) allocation failed: %s",
+                     static_cast<unsigned>(i + 1), static_cast<unsigned>(num),
+                     static_cast<unsigned>(len), esp_err_to_name(ret));
+            free_bulk_pool(h);
+            return ret;
+        }
+        h->bulk[i]->device_handle = h->dev;
+        h->bulk[i]->bEndpointAddress = ESP_RTL_SDR_BULK_EP_IN;
+        h->bulk[i]->num_bytes = len;
+        h->bulk[i]->callback = bulk_cb;
+        h->bulk[i]->context = h;
+    }
+    return ESP_OK;
+}
+
+static void destroy_iq_ring(esp_rtl_sdr_handle *h)
+{
+    if (h == nullptr) {
+        return;
+    }
+    for (size_t i = 0; i < kRingDepth; ++i) {
+        if (h->ring[i].data != nullptr) {
+            free(h->ring[i].data);
+            h->ring[i].data = nullptr;
+        }
+        h->ring[i].capacity = 0;
+        h->ring[i].bytes = 0;
+    }
+    if (h->free_q != nullptr) {
+        vQueueDelete(h->free_q);
+        h->free_q = nullptr;
+    }
+    if (h->filled_q != nullptr) {
+        vQueueDelete(h->filled_q);
+        h->filled_q = nullptr;
+    }
+}
+
+static esp_err_t ensure_ring(esp_rtl_sdr_handle *h, size_t slot_bytes)
+{
+    if (h->free_q != nullptr && h->filled_q != nullptr && h->ring[0].data != nullptr) {
+        return ESP_OK;
+    }
+    /* Partial prior failure — tear down before rebuild (fail-closed). */
+    destroy_iq_ring(h);
+
+    QueueHandle_t free_q = xQueueCreate(kRingDepth, sizeof(IqSlot *));
+    QueueHandle_t filled_q = xQueueCreate(kRingDepth, sizeof(IqSlot *));
+    if (free_q == nullptr || filled_q == nullptr) {
+        if (free_q) {
+            vQueueDelete(free_q);
+        }
+        if (filled_q) {
+            vQueueDelete(filled_q);
+        }
+        return ESP_ERR_NO_MEM;
+    }
+    IqSlot temp[kRingDepth]{};
+    for (size_t i = 0; i < kRingDepth; ++i) {
+        temp[i].capacity = slot_bytes;
+        temp[i].data = static_cast<uint8_t *>(
+            heap_caps_malloc(slot_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (temp[i].data == nullptr) {
+            temp[i].data =
+                static_cast<uint8_t *>(heap_caps_malloc(slot_bytes, MALLOC_CAP_INTERNAL));
+        }
+        if (temp[i].data == nullptr) {
+            for (size_t j = 0; j < i; ++j) {
+                free(temp[j].data);
+            }
+            vQueueDelete(free_q);
+            vQueueDelete(filled_q);
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    h->free_q = free_q;
+    h->filled_q = filled_q;
+    for (size_t i = 0; i < kRingDepth; ++i) {
+        h->ring[i] = temp[i];
+        IqSlot *p = &h->ring[i];
+        xQueueSend(h->free_q, &p, 0);
+    }
+    return ESP_OK;
+}
+
+/* -------------------------------------------------------------------------- */
+/* USB client / host tasks                                                    */
+/* -------------------------------------------------------------------------- */
+
+static void str_desc_ascii(const usb_str_desc_t *d, char *out, size_t out_sz)
+{
+    if (out_sz == 0) {
+        return;
+    }
+    if (d == nullptr) {
+        out[0] = '\0';
+        return;
+    }
+    const size_t nchars = (d->bLength > 2) ? (d->bLength - 2) / 2 : 0;
+    const size_t n = (nchars < out_sz - 1) ? nchars : out_sz - 1;
+    for (size_t i = 0; i < n; ++i) {
+        const uint16_t v = d->wData[i];
+        out[i] = (v >= 32 && v <= 126) ? static_cast<char>(v) : '?';
+    }
+    out[n] = '\0';
+}
+
+static void fill_topology(const usb_device_info_t *info, uint8_t *parent_addr, uint8_t *hub_port)
+{
+    if (parent_addr != nullptr) {
+        *parent_addr = 0;
+    }
+    if (hub_port != nullptr) {
+        *hub_port = 0;
+    }
+    if (info == nullptr || info->parent.dev_hdl == nullptr) {
+        return;
+    }
+    if (hub_port != nullptr) {
+        *hub_port = info->parent.port_num;
+    }
+    usb_device_info_t pinfo{};
+    if (usb_host_device_info(info->parent.dev_hdl, &pinfo) == ESP_OK && parent_addr != nullptr) {
+        *parent_addr = pinfo.dev_addr;
+    }
+}
+
+static RtlProfileId identify_profile(esp_rtl_sdr_handle *h, usb_device_handle_t dev,
+                                     const usb_device_desc_t *dd, const usb_device_info_t *info,
+                                     esp_rtl_sdr_device_info_t *out)
+{
+    if (dd == nullptr || info == nullptr || out == nullptr) {
+        return RtlProfileId::Unknown;
+    }
+    char mfg[48]{}, prod[48]{}, ser[32]{};
+    str_desc_ascii(info->str_desc_manufacturer, mfg, sizeof(mfg));
+    str_desc_ascii(info->str_desc_product, prod, sizeof(prod));
+    str_desc_ascii(info->str_desc_serial_num, ser, sizeof(ser));
+
+    RtlProfileProbeResult probe{};
+    RtlProfileId profile = rsp1_compatible(dd->idVendor, dd->idProduct) ? RtlProfileId::Rsp1 : rtl_profile_from_descriptors(dd->idVendor, dd->idProduct, mfg, prod);
+    if (profile == RtlProfileId::Unknown && dd->idVendor == kVid && dd->idProduct == kPid) {
+        /* ctrl_submit_device pumps client events when probing from client_task. */
+        (void)probe_blog_v3_tuner(h, dev, &probe);
+        profile = rtl_profile_select(dd->idVendor, dd->idProduct, mfg, prod, probe);
+    }
+    if (profile == RtlProfileId::Unknown) {
+        return RtlProfileId::Unknown;
+    }
+    out->vid = dd->idVendor;
+    out->pid = dd->idProduct;
+    out->high_speed = (info->speed == USB_SPEED_HIGH);
+    out->present = true;
+    std::snprintf(out->manufacturer, sizeof(out->manufacturer), "%s", mfg);
+    std::snprintf(out->product, sizeof(out->product), "%s", prod);
+    std::snprintf(out->serial, sizeof(out->serial), "%s", ser);
+    return profile;
+}
+
+/** Probe address; if accepted profile, fill candidate and close unless keep_open. */
+static bool probe_candidate(esp_rtl_sdr_handle *h, uint8_t addr, DeviceCandidate *out,
+                            bool keep_open)
+{
+    if (h == nullptr || out == nullptr || h->client == nullptr) {
+        return false;
+    }
+    /* Already owning this address. */
+    if (h->dev != nullptr && h->open_addr == addr) {
+        out->addr = addr;
+        out->parent_addr = h->usb_parent_addr;
+        out->hub_port = h->usb_hub_port;
+        out->info = h->info;
+        out->profile = h->profile;
+        out->valid = true;
+        return true;
+    }
+    if (keep_open) {
+        if (!session_lock()) {
+            return false;
+        }
+        const bool taken =
+            rtl_claim_taken_by_other(&s_usb_session.claims, addr, h->logical_index);
+        if (taken) {
+            s_usb_session.claim_conflicts++;
+            session_unlock();
+            RTL_LOGW(h, "USB addr=%u already claimed by another handle",
+                     static_cast<unsigned>(addr));
+            return false;
+        }
+        if (!rtl_claim_try(&s_usb_session.claims, addr, h->logical_index)) {
+            s_usb_session.claim_conflicts++;
+            session_unlock();
+            RTL_LOGW(h, "USB addr=%u claim table full", static_cast<unsigned>(addr));
+            return false;
+        }
+        session_unlock();
+    }
+    usb_device_handle_t dev = nullptr;
+    if (usb_host_device_open(h->client, addr, &dev) != ESP_OK) {
+        if (keep_open) {
+            if (session_lock()) {
+                rtl_claim_release(&s_usb_session.claims, addr, h->logical_index);
+                session_unlock();
+            }
+        }
+        return false;
+    }
+    const usb_device_desc_t *dd = nullptr;
+    usb_device_info_t info{};
+    if (usb_host_get_device_descriptor(dev, &dd) != ESP_OK ||
+        usb_host_device_info(dev, &info) != ESP_OK) {
+        close_device_safely(h, dev);
+        if (keep_open) {
+            if (session_lock()) {
+                rtl_claim_release(&s_usb_session.claims, addr, h->logical_index);
+                session_unlock();
+            }
+        }
+        return false;
+    }
+    if (addr == h->rsp_addr) h->rsp_addr = 0;
+    if (dd && rsp1_compatible(dd->idVendor, dd->idProduct)) {
+        h->rsp_addr = addr;
+        h->rsp_info = {};
+        h->rsp_info.vid = dd->idVendor;
+        h->rsp_info.pid = dd->idProduct;
+        h->rsp_info.present = true;
+        h->rsp_info.high_speed = info.speed == USB_SPEED_HIGH;
+        std::snprintf(h->rsp_info.product, sizeof(h->rsp_info.product), "SDRplay RSP1 compatible");
+        RTL_LOGI(h, "SDRplay RSP1 compatible at addr=%u (Mirics bulk probe)", unsigned(addr));
+    }
+    esp_rtl_sdr_device_info_t di{};
+    const RtlProfileId profile = identify_profile(h, dev, dd, &info, &di);
+    const usb_config_desc_t *config = nullptr;
+    const bool usable_config =
+        profile != RtlProfileId::Unknown && usb_host_get_active_config_descriptor(dev, &config) == ESP_OK &&
+        config != nullptr &&
+        rtl_usb::config_has_bulk_in(reinterpret_cast<const uint8_t *>(config), config->wTotalLength,
+                                    ESP_RTL_SDR_BULK_EP_IN, profile == RtlProfileId::Rsp1 ? 3 : 0);
+    if (profile != RtlProfileId::Unknown && !usable_config) {
+        RTL_LOGW(h, "usb addr=%u: no usable bulk IN endpoint in the configuration descriptor",
+                 static_cast<unsigned>(addr));
+    }
+    if (profile == RtlProfileId::Unknown || !usable_config) {
+        close_device_safely(h, dev);
+        if (keep_open) {
+            if (session_lock()) {
+                rtl_claim_release(&s_usb_session.claims, addr, h->logical_index);
+                session_unlock();
+            }
+        }
+        return false;
+    }
+    uint8_t parent_addr = 0;
+    uint8_t hub_port = 0;
+    fill_topology(&info, &parent_addr, &hub_port);
+    out->addr = addr;
+    out->parent_addr = parent_addr;
+    out->hub_port = hub_port;
+    out->info = di;
+    out->profile = profile;
+    out->valid = true;
+    if (keep_open && h->dev == nullptr) {
+        h->dev = dev;
+        h->open_addr = addr;
+        h->usb_parent_addr = parent_addr;
+        h->usb_hub_port = hub_port;
+        apply_profile_to_handle(h, profile, di);
+        return true;
+    }
+    close_device_safely(h, dev);
+    if (keep_open) {
+        if (session_lock()) {
+            rtl_claim_release(&s_usb_session.claims, addr, h->logical_index);
+            session_unlock();
+        }
+    }
+    return true;
+}
+
+static void rebuild_candidate_list(esp_rtl_sdr_handle *h)
+{
+    h->candidate_count = 0;
+    for (auto &c : h->candidates) {
+        c = DeviceCandidate{};
+    }
+    uint8_t addrs[16];
+    int n = 0;
+    if (usb_host_device_addr_list_fill(sizeof(addrs), addrs, &n) != ESP_OK || n <= 0) {
+        return;
+    }
+    for (int i = 0; i < n && h->candidate_count < ESP_RTL_SDR_MAX_DEVICES; ++i) {
+        /* Never probe a device another handle already owns.
+         *
+         * probe_candidate() opens the device and runs EP0 control
+         * transfers. On a device with an active bulk stream that halts its
+         * pipe, and the next resubmit fails with ESP_ERR_INVALID_STATE -
+         * the stream dies silently while still reporting STATE_STREAMING.
+         * With one dongle this almost never showed; with two it killed the
+         * second receiver 5.15 s after start, once per rescan.
+         *
+         * Applications were left choosing between hot-plug discovery and
+         * stable streams. They should not have to: a claimed address is
+         * already identified by its owner, so it is carried through as a
+         * candidate without being touched. Only unclaimed addresses get
+         * the invasive probe. */
+        if (rtl_claim_taken_by_other(&s_usb_session.claims, addrs[i],
+                                     h->logical_index)) {
+            DeviceCandidate held{};
+            held.addr = addrs[i];
+            h->candidates[h->candidate_count++] = held;
+            continue;
+        }
+        DeviceCandidate cand{};
+        if (probe_candidate(h, addrs[i], &cand, false)) {
+            h->candidates[h->candidate_count++] = cand;
+        }
+    }
+}
+
+static bool serial_matches_preferred(const esp_rtl_sdr_handle *h, const char *serial)
+{
+    if (h->preferred_serial[0] == '\0') {
+        return true;
+    }
+    return serial != nullptr && std::strcmp(h->preferred_serial, serial) == 0;
+}
+
+static bool candidate_claimed_by_other(const esp_rtl_sdr_handle *h, uint8_t addr)
+{
+    if (!session_lock()) {
+        return true;
+    }
+    const bool taken = rtl_claim_taken_by_other(&s_usb_session.claims, addr, h->logical_index);
+    session_unlock();
+    return taken;
+}
+
+/** Open preferred candidate. If fire_events is false, caller emits after unlock. */
+static void open_selected_candidate(esp_rtl_sdr_handle *h, bool fire_events = true)
+{
+    if (h->dev != nullptr || h->candidate_count == 0) {
+        return;
+    }
+    size_t idx = h->preferred_device_index;
+    if (h->preferred_serial[0] != '\0') {
+        bool found = false;
+        for (size_t i = 0; i < h->candidate_count; ++i) {
+            if (std::strcmp(h->candidates[i].info.serial, h->preferred_serial) == 0) {
+                idx = i;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            RTL_LOGW(h, "preferred serial not found; no device open");
+            return;
+        }
+    } else if (idx == ESP_RTL_SDR_BIND_ANY || idx >= h->candidate_count) {
+        idx = SIZE_MAX;
+        for (size_t i = 0; i < h->candidate_count; ++i) {
+            if (!candidate_claimed_by_other(h, h->candidates[i].addr)) {
+                idx = i;
+                break;
+            }
+        }
+        if (idx == SIZE_MAX) {
+            RTL_LOGW(h, "no unclaimed RTL-SDR candidate");
+            return;
+        }
+    } else if (candidate_claimed_by_other(h, h->candidates[idx].addr)) {
+        RTL_LOGW(h, "candidate index %u addr=%u claimed by another handle",
+                 static_cast<unsigned>(idx), static_cast<unsigned>(h->candidates[idx].addr));
+        return;
+    }
+    DeviceCandidate cand{};
+    if (!probe_candidate(h, h->candidates[idx].addr, &cand, true)) {
+        RTL_LOGW(h, "failed to open candidate index %u addr=%u", static_cast<unsigned>(idx),
+                 static_cast<unsigned>(h->candidates[idx].addr));
+        return;
+    }
+    h->preferred_device_index = idx;
+    h->enum_index = static_cast<uint8_t>(idx);
+    char path[24];
+    esp_rtl_sdr_format_usb_path(cand.parent_addr, cand.hub_port, path, sizeof(path));
+    RTL_LOGI(h, "USB device opened addr=%u path=%s serial=%s hs=%d index=%u",
+             static_cast<unsigned>(cand.addr), path, cand.info.serial,
+             static_cast<int>(cand.info.high_speed), static_cast<unsigned>(idx));
+    RTL_LOGI(h, "tuner=%s manufacturer=%s product=%s caps=0x%08x",
+             rtl_profile_name(cand.profile), cand.info.manufacturer, cand.info.product,
+             static_cast<unsigned>(rtl_profile_device_capabilities(cand.profile)));
+
+    if (fire_events) {
+        esp_rtl_sdr_event_cb_t cb = h->cfg.event_cb;
+        void *ctx = h->cfg.event_ctx;
+        if (cb) {
+            emit_after_unlock(h, ESP_RTL_SDR_EVT_ENUMERATED, &h->info, cb, ctx);
+            emit_after_unlock(h, ESP_RTL_SDR_EVT_READY, nullptr, cb, ctx);
+        }
+    }
+}
+
+static void try_open_device(esp_rtl_sdr_handle *h, uint8_t addr)
+{
+    if (h->dev != nullptr) {
+        return;
+    }
+    if (candidate_claimed_by_other(h, addr)) {
+        RTL_LOGI(h, "usb probe skip addr=%u (claimed by another handle)",
+                 static_cast<unsigned>(addr));
+        return;
+    }
+    DeviceCandidate cand{};
+    if (!probe_candidate(h, addr, &cand, false)) {
+        if (h->rsp_addr == addr) return;
+        RTL_LOGW(h, "reject USB addr=%u (not accepted profile)", static_cast<unsigned>(addr));
+        return;
+    }
+    /* Rebuild list and open preferred (may be this device or another). */
+    rebuild_candidate_list(h);
+    if (!serial_matches_preferred(h, cand.info.serial) && h->preferred_serial[0] != '\0') {
+        /* Not the preferred serial; leave closed unless no preference match later. */
+        open_selected_candidate(h);
+        return;
+    }
+    /* Prefer explicit index when serial unset and bind is not ANY. */
+    size_t match_idx = 0;
+    for (size_t i = 0; i < h->candidate_count; ++i) {
+        if (h->candidates[i].addr == addr) {
+            match_idx = i;
+            break;
+        }
+    }
+    if (h->preferred_serial[0] == '\0' && h->preferred_device_index != ESP_RTL_SDR_BIND_ANY &&
+        match_idx != h->preferred_device_index && h->candidate_count > 1) {
+        open_selected_candidate(h);
+        return;
+    }
+    if (probe_candidate(h, addr, &cand, true)) {
+        h->preferred_device_index = match_idx;
+        h->enum_index = static_cast<uint8_t>(match_idx);
+        char path[24];
+        esp_rtl_sdr_format_usb_path(cand.parent_addr, cand.hub_port, path, sizeof(path));
+        RTL_LOGI(h, "USB device opened addr=%u path=%s serial=%s hs=%d",
+                 static_cast<unsigned>(cand.addr), path, cand.info.serial,
+                 static_cast<int>(cand.info.high_speed));
+        RTL_LOGI(h, "tuner=%s caps=0x%08x", rtl_profile_name(cand.profile),
+                 static_cast<unsigned>(rtl_profile_device_capabilities(cand.profile)));
+        esp_rtl_sdr_event_cb_t cb = h->cfg.event_cb;
+        void *ctx = h->cfg.event_ctx;
+        if (cb) {
+            emit_after_unlock(h, ESP_RTL_SDR_EVT_ENUMERATED, &h->info, cb, ctx);
+            emit_after_unlock(h, ESP_RTL_SDR_EVT_READY, nullptr, cb, ctx);
+        }
+    }
+}
+
+static void client_event_cb(const usb_host_client_event_msg_t *event, void *arg)
+{
+    auto *h = static_cast<esp_rtl_sdr_handle *>(arg);
+    if (h == nullptr || event == nullptr) {
+        return;
+    }
+    if (event->event == USB_HOST_CLIENT_EVENT_NEW_DEV) {
+        /* ESP-IDF's own enumeration (enum.c) survived long enough to deliver
+         * this event, so the fault-guard's risky window is over for now. */
+        usb_fault_guard_disarm();
+        if (session_lock()) {
+            s_usb_session.new_dev_events++;
+            session_unlock();
+        }
+        const uint8_t addr = event->new_dev.address;
+        const bool queued = h->probe_q != nullptr && xQueueSend(h->probe_q, &addr, 0) == pdTRUE;
+        RTL_LOGI(h, "usb new_device addr=%u queued=%d", static_cast<unsigned>(addr),
+                 static_cast<int>(queued));
+        if (!queued) {
+            RTL_LOGE(h, "usb probe_queue_full addr=%u", static_cast<unsigned>(addr));
+        }
+    } else if (event->event == USB_HOST_CLIENT_EVENT_DEV_GONE &&
+               event->dev_gone.dev_hdl == h->dev) {
+        if (session_lock()) {
+            s_usb_session.gone_events++;
+            session_unlock();
+        }
+        h->device_gone = true;
+    }
+}
+
+static void host_lib_task_fn(void *arg)
+{
+    (void)arg;
+    while (s_usb_session.host_task_run) {
+        uint32_t flags = 0;
+        /* 50 ms: faster join on uninstall than 100 ms. */
+        usb_host_lib_handle_events(pdMS_TO_TICKS(50), &flags);
+    }
+    if (s_usb_session.host_join_waiter != nullptr) {
+        xTaskNotifyGive(s_usb_session.host_join_waiter);
+    }
+    vTaskDelete(nullptr);
+}
+
+/* Time limits for releasing an unplugged device (all waits are bounded). */
+static constexpr uint32_t kUnplugWaitMs = 2000;      /* plus control_timeout_ms */
+static constexpr uint32_t kUnplugFlushMs = 1000;
+static constexpr uint32_t kUnplugFinalFlushMs = 1000;
+static constexpr uint32_t kEnumCheckEveryMs = 500;
+static constexpr uint32_t kRootPortOffMs = 300; /* VBUS stays off long enough for a device to drop fully */
+
+/* Pump this handle's client events (bulk completions are delivered here) until the bulk URBs have come back
+ * or ms have passed. */
+static void pump_until_bulk_idle(esp_rtl_sdr_handle *h, uint32_t ms)
+{
+    const TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(ms);
+    for (;;) {
+        if (h->live_urbs == 0 || !h->tasks_run) {
+            break;
+        }
+        if (static_cast<int32_t>(deadline - xTaskGetTickCount()) <= 0) {
+            break;
+        }
+        (void)usb_host_client_handle_events(h->client, 0);
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+}
+
+/* Hand the bulk IN endpoint's queued transfers back to the host stack. */
+static void kick_bulk_endpoint(esp_rtl_sdr_handle *h)
+{
+    usb_host_endpoint_halt(h->dev, ESP_RTL_SDR_BULK_EP_IN);
+    usb_host_endpoint_flush(h->dev, ESP_RTL_SDR_BULK_EP_IN);
+    usb_host_endpoint_clear(h->dev, ESP_RTL_SDR_BULK_EP_IN);
+}
+
+/**
+ * Get a disconnected device ready to be closed. Closing and releasing the interface refuse while transfers
+ * are pending, and a retune, sideband write or stop on another task may be mid-sequence on h->dev, so first
+ * claim the shared EP0 window and wait for the bulk URBs to come back (they complete NO_DEVICE and are not
+ * resubmitted once device_gone is set). Every wait is bounded; if URBs still have not retired they are leaked on
+ * purpose instead of freed under the host controller (free_bulk_pool() refuses while live_urbs > 0).
+ * @return true if this task now owns the EP0 window and must release it after the close.
+ */
+static bool release_after_unplug(esp_rtl_sdr_handle *h)
+{
+    bool owns_ep0 = false;
+    const auto try_take_ep0 = [&]() {
+        if (!owns_ep0) {
+            owns_ep0 = !h->ep0_sideband_busy.exchange(true);
+        }
+    };
+
+    /* Phase 1: wait for the URBs to come back on their own, taking the EP0 window as soon as it is free. */
+    const TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(kUnplugWaitMs + h->cfg.control_timeout_ms);
+    while (static_cast<int32_t>(deadline - xTaskGetTickCount()) > 0) {
+        try_take_ep0();
+        if (owns_ep0 && h->live_urbs == 0) {
+            return true;
+        }
+        (void)usb_host_client_handle_events(h->client, 0);
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    if (!owns_ep0) {
+        RTL_LOGW(h, "usb: device unplugged while another task still held the EP0 window");
+    }
+
+    /* Phase 2: push the endpoint's queue back to the host stack, twice, pumping events after each push. */
+    for (const uint32_t window_ms : {kUnplugFlushMs, kUnplugFinalFlushMs}) {
+        if (h->live_urbs == 0 || h->dev == nullptr) {
+            break;
+        }
+        RTL_LOGW(h, "usb: unplugged with %u bulk URBs outstanding, flushing the endpoint",
+                 static_cast<unsigned>(h->live_urbs));
+        kick_bulk_endpoint(h);
+        pump_until_bulk_idle(h, window_ms);
+    }
+
+    /* Phase 3: whatever is still out will not return; closing proceeds and the pool is kept (not freed). */
+    if (h->live_urbs > 0) {
+        RTL_LOGW(h, "usb: %u bulk URBs did not return after the unplug; keeping them allocated and closing",
+                 static_cast<unsigned>(h->live_urbs));
+    }
+    return owns_ep0;
+}
+
+/**
+ * A dongle that fails to enumerate (seen on ESP32-P4 resets with the dongle attached: "ENUM:
+ * CHECK_SHORT_DEV_DESC FAILED") is never reported to clients, so nothing retries until it is replugged. When this
+ * driver installed the host library and no device on the bus has finished enumeration for a while, power-cycle the
+ * root port so the hub state machine enumerates again, backing off 10/20/40/60 s (rtl_usb::EnumRetry).
+ * Session-wide: whichever handle's client task gets here first does the check, at most every kEnumCheckEveryMs.
+ * A device that is open resets the timer, so a device that has been working never counts as "none".
+ */
+static void recover_failed_enumeration(esp_rtl_sdr_handle *h)
+{
+    if (h->dev != nullptr) {
+        if (session_lock()) {
+            s_usb_session.enum_retry.device_present();
+            session_unlock();
+        }
+        return;
+    }
+    if (!session_lock()) {
+        return;
+    }
+    const TickType_t tick_now = xTaskGetTickCount();
+    const bool somebody_else_owns_host = s_usb_session.external_host || !s_usb_session.host_installed;
+    if (somebody_else_owns_host || s_usb_session.bringing_up ||
+        (tick_now - s_usb_session.enum_last_scan) < pdMS_TO_TICKS(kEnumCheckEveryMs)) {
+        session_unlock();
+        return;
+    }
+    s_usb_session.enum_last_scan = tick_now;
+    /* Only fully enumerated devices count: one whose enumeration failed stays in the host library's device list
+     * at address 0 until it is unplugged, which is the case this exists for. */
+    uint8_t addrs[ESP_RTL_SDR_MAX_DEVICES * 4];
+    int addressed = 0;
+    const esp_err_t listed = usb_host_device_addr_list_fill(sizeof(addrs), addrs, &addressed);
+    if (listed != ESP_OK || addressed > 0) {
+        s_usb_session.enum_retry.device_present();
+        session_unlock();
+        return;
+    }
+    const uint32_t now_ms = static_cast<uint32_t>(tick_now) * portTICK_PERIOD_MS;
+    const uint32_t waited_ms = s_usb_session.enum_retry.current_wait_ms();
+    const bool due = s_usb_session.enum_retry.no_device(now_ms);
+    session_unlock();
+    if (!due) {
+        return;
+    }
+
+    RTL_LOGW(h, "usb: nothing has enumerated for %u ms, cycling the root port power",
+             static_cast<unsigned>(waited_ms));
+    /* Re-enumeration is the same risky window install() guards; NEW_DEV or the settle timer disarms it. */
+    usb_fault_guard_disarm();
+    usb_fault_guard_arm();
+    if (usb_host_lib_set_root_port_power(false) == ESP_OK) {
+        vTaskDelay(pdMS_TO_TICKS(kRootPortOffMs));
+        (void)usb_host_lib_set_root_port_power(true);
+    }
+    if (session_lock()) {
+        s_usb_session.enum_retry.cycled(static_cast<uint32_t>(xTaskGetTickCount()) * portTICK_PERIOD_MS);
+        session_unlock();
+    }
+}
+
+static void client_task_fn(void *arg)
+{
+    auto *h = static_cast<esp_rtl_sdr_handle *>(arg);
+    while (h->tasks_run) {
+        usb_host_client_handle_events(h->client, pdMS_TO_TICKS(20));
+        retry_deferred_closes(h);
+        recover_failed_enumeration(h);
+        if (h->device_gone) {
+            RTL_LOGW(h, "usb disconnected profile=%s addr=%u (other handles unaffected)",
+                     rtl_profile_name(h->profile), static_cast<unsigned>(h->open_addr));
+            h->streaming = false;
+            const bool ep0_held = release_after_unplug(h);
+            close_opened_device(h);
+            /* Only now: other tasks keep seeing device_gone until h->dev is closed. */
+            h->device_gone = false;
+            clear_profile_runtime_state(h);
+            h->info = {};
+            h->info.present = false;
+            h->state = ESP_RTL_SDR_STATE_IDLE;
+            if (ep0_held) {
+                h->ep0_sideband_busy = false;
+            }
+            const uint8_t rescan = 0;
+            (void)xQueueSend(h->probe_q, &rescan, 0);
+            esp_rtl_sdr_event_cb_t cb = h->cfg.event_cb;
+            void *ctx = h->cfg.event_ctx;
+            if (cb) {
+                emit_after_unlock(h, ESP_RTL_SDR_EVT_DISCONNECTED, nullptr, cb, ctx);
+            }
+        }
+        uint8_t addr = 0;
+        while (xQueueReceive(h->probe_q, &addr, 0) == pdTRUE) {
+            if (addr == 0) {
+                RTL_LOGI(h, "usb probe_rescan");
+                rebuild_candidate_list(h);
+                open_selected_candidate(h);
+            } else {
+                RTL_LOGI(h, "usb probe_begin addr=%u", static_cast<unsigned>(addr));
+                try_open_device(h, addr);
+            }
+        }
+    }
+    worker_task_exit(h);
+}
+
+static esp_err_t session_acquire(esp_rtl_sdr_handle *h)
+{
+    if (!session_lock()) {
+        return ESP_ERR_NO_MEM;
+    }
+    const int slot = session_alloc_slot();
+    if (slot < 0) {
+        session_unlock();
+        ESP_LOGE(TAG, "too many concurrent RTL handles (max %u)",
+                 static_cast<unsigned>(ESP_RTL_SDR_MAX_DEVICES));
+        return ESP_ERR_NO_MEM;
+    }
+    h->logical_index = static_cast<uint8_t>(slot);
+    std::snprintf(h->log_id, sizeof(h->log_id), "RTL%u",
+                  static_cast<unsigned>(slot) % ESP_RTL_SDR_MAX_DEVICES);
+
+    while (s_usb_session.bringing_up) {
+        session_unlock();
+        vTaskDelay(pdMS_TO_TICKS(5));
+        if (!session_lock()) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    const bool first = (s_usb_session.refcount == 0);
+    if (first) {
+        s_usb_session.external_host = h->cfg.host_library_already_installed;
+        rtl_claim_clear(&s_usb_session.claims);
+        s_usb_session.new_dev_events = 0;
+        s_usb_session.gone_events = 0;
+        s_usb_session.claim_conflicts = 0;
+        if (!s_usb_session.external_host) {
+            s_usb_session.bringing_up = true;
+        }
+    }
+    s_usb_session.refcount++;
+    const bool need_install = first && !s_usb_session.external_host;
+    session_unlock();
+
+    h->owns_host = false;
+    h->host_task = nullptr;
+
+    if (need_install) {
+        usb_host_config_t hc{};
+        hc.intr_flags = ESP_INTR_FLAG_LEVEL1;
+        /*
+         * Do not set peripheral_map here: field is not present on all IDF 5.3/5.4
+         * headers. Default install selects the primary HS host on ESP32-P4.
+         */
+        esp_err_t ret = usb_host_install(&hc);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "usb_host_install: %s", esp_err_to_name(ret));
+            if (session_lock()) {
+                s_usb_session.refcount--;
+                s_usb_session.bringing_up = false;
+                session_free_slot(slot);
+                session_unlock();
+            }
+            h->logical_index = 0xFF;
+            return ret;
+        }
+        if (session_lock()) {
+            s_usb_session.host_installed = true;
+            s_usb_session.host_task_run = true;
+            session_unlock();
+        }
+        if (xTaskCreatePinnedToCore(host_lib_task_fn, "rtl_usb_lib", 4096, nullptr, kUsbPrio,
+                                    &s_usb_session.host_task, kUsbCore) != pdPASS) {
+            (void)usb_host_uninstall();
+            if (session_lock()) {
+                s_usb_session.host_installed = false;
+                s_usb_session.host_task_run = false;
+                s_usb_session.bringing_up = false;
+                s_usb_session.refcount--;
+                session_free_slot(slot);
+                session_unlock();
+            }
+            h->logical_index = 0xFF;
+            return ESP_ERR_NO_MEM;
+        }
+        if (session_lock()) {
+            s_usb_session.bringing_up = false;
+            session_unlock();
+        }
+        RTL_LOGI(h, "USB host session started (shared)");
+    } else {
+        RTL_LOGI(h, "USB host session joined refcount now includes this handle");
+    }
+    return ESP_OK;
+}
+
+static void session_release(esp_rtl_sdr_handle *h)
+{
+    if (h == nullptr) {
+        return;
+    }
+    const int slot = (h->logical_index < ESP_RTL_SDR_MAX_DEVICES) ? h->logical_index : -1;
+    bool last = false;
+    bool we_installed = false;
+    if (session_lock()) {
+        if (slot >= 0) {
+            session_free_slot(slot);
+        }
+        if (slot >= 0 && s_usb_session.refcount > 0) {
+            s_usb_session.refcount--;
+        }
+        last = (s_usb_session.refcount == 0);
+        we_installed = last && s_usb_session.host_installed && !s_usb_session.external_host;
+        session_unlock();
+    }
+    h->logical_index = 0xFF;
+    std::snprintf(h->log_id, sizeof(h->log_id), "RTL?");
+
+    if (!we_installed) {
+        return;
+    }
+
+    s_usb_session.host_join_waiter = xTaskGetCurrentTaskHandle();
+    s_usb_session.host_task_run = false;
+    (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500));
+    s_usb_session.host_join_waiter = nullptr;
+    s_usb_session.host_task = nullptr;
+
+    const esp_err_t uerr = usb_host_uninstall();
+    if (uerr != ESP_OK) {
+        ESP_LOGE(TAG, "usb_host_uninstall failed (%s)", esp_err_to_name(uerr));
+    }
+    if (session_lock()) {
+        s_usb_session.host_installed = false;
+        session_unlock();
+    }
+}
+
+static esp_err_t start_usb_stack(esp_rtl_sdr_handle *h)
+{
+    h->tasks_run = true;
+    h->worker_task_count = 0;
+    h->probe_q = xQueueCreate(kProbeQueueDepth, sizeof(uint8_t));
+    if (h->probe_q == nullptr) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    esp_err_t ret = session_acquire(h);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+
+    usb_host_client_config_t cc{};
+    cc.is_synchronous = false;
+    cc.max_num_event_msg = 8;
+    cc.async.client_event_callback = client_event_cb;
+    cc.async.callback_arg = h;
+    ret = usb_host_client_register(&cc, &h->client);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    h->client_registered = true;
+
+    const UBaseType_t prio =
+        h->cfg.usb_task_priority ? h->cfg.usb_task_priority : kClientPrio;
+    const BaseType_t core =
+        (h->cfg.usb_task_core_id == 0xFF) ? kUsbCore : h->cfg.usb_task_core_id;
+    char cli_name[12];
+    std::snprintf(cli_name, sizeof(cli_name), "rtl_cli%u",
+                  static_cast<unsigned>(h->logical_index));
+    if (xTaskCreatePinnedToCore(client_task_fn, cli_name, 6144, h, prio, &h->client_task,
+                                core) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+    h->worker_task_count++;
+
+    /* Scan already-attached devices from the registered client's task. */
+    const uint8_t rescan = 0;
+    if (xQueueSend(h->probe_q, &rescan, 0) != pdTRUE) {
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Lifecycle                                                                  */
+/* -------------------------------------------------------------------------- */
+
+esp_err_t esp_rtl_sdr_install(const esp_rtl_sdr_config_t *config,
+                                 esp_rtl_sdr_handle_t *out_handle)
+{
+    if (out_handle != nullptr) {
+        *out_handle = nullptr;
+    }
+    if (config == nullptr || out_handle == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_err_t verr = esp_rtl_sdr_config_validate(config);
+    if (verr != ESP_OK) {
+        return verr;
+    }
+
+    auto *h = new (std::nothrow) esp_rtl_sdr_handle();
+    if (h == nullptr) {
+        return ESP_ERR_NO_MEM;
+    }
+    h->lock = xSemaphoreCreateMutex();
+    h->ctrl_sem = xSemaphoreCreateBinary();
+    h->ctrl_mutex = xSemaphoreCreateMutex();
+    h->bulk_done_sem = xSemaphoreCreateCounting(ESP_RTL_SDR_MAX_XFER_COUNT, 0);
+    if (h->lock == nullptr || h->ctrl_sem == nullptr || h->ctrl_mutex == nullptr ||
+        h->bulk_done_sem == nullptr) {
+        destroy_install_sync_objects(h);
+        delete h;
+        return ESP_ERR_NO_MEM;
+    }
+
+    h->magic = kHandleMagic;
+    {
+        esp_rtl_sdr_config_t full;
+        esp_rtl_sdr_config_default(&full);
+        std::memcpy(&full, config, config->struct_size);
+        full.struct_size = sizeof(full);
+        h->cfg = full;
+    }
+    h->state = ESP_RTL_SDR_STATE_IDLE;
+    clear_profile_runtime_state(h);
+    h->info = {};
+    h->info.present = false;
+    h->preferred_device_index = h->cfg.bind_device_index;
+    if (h->cfg.bind_serial[0] != '\0') {
+        std::snprintf(h->preferred_serial, sizeof(h->preferred_serial), "%s",
+                      h->cfg.bind_serial);
+    }
+
+    if (usb_host_transfer_alloc(kCtrlXferBytes, 0, &h->ctrl_xfer) != ESP_OK) {
+        h->magic = 0;
+        destroy_install_sync_objects(h);
+        delete h;
+        return ESP_ERR_NO_MEM;
+    }
+
+    if (usb_fault_guard_boot_check()) {
+        s_usb_fault_guard_safe_mode_this_boot = true;
+        ESP_LOGE(TAG,
+                 "USB fault guard latched: %u consecutive enumeration-time panics; "
+                 "skipping usb_host_install this boot. Call "
+                 "esp_rtl_sdr_usb_fault_guard_reset() to retry.",
+                 static_cast<unsigned>(s_usb_fault_guard.panic_count));
+        h->magic = 0;
+        usb_host_transfer_free(h->ctrl_xfer);
+        h->ctrl_xfer = nullptr;
+        destroy_install_sync_objects(h);
+        delete h;
+        return ESP_RTL_SDR_ERR_USB_SAFE_MODE;
+    }
+    s_usb_fault_guard_safe_mode_this_boot = false;
+
+    usb_fault_guard_arm();
+    esp_err_t ret = start_usb_stack(h);
+    if (ret != ESP_OK) {
+        /* Failed for a reason unrelated to a crash (e.g. ENOMEM) — don't
+         * hold the guard armed across a boot where nothing will run. */
+        usb_fault_guard_disarm();
+        esp_rtl_sdr_uninstall(h);
+        return ret;
+    }
+
+    RTL_LOGI(h, "install v%s caps=0x%08x xfer=%ux%u bind=%s",
+             esp_rtl_sdr_get_version_string(),
+             static_cast<unsigned>(esp_rtl_sdr_get_capabilities()),
+             static_cast<unsigned>(config->transfer_count),
+             static_cast<unsigned>(config->transfer_bytes),
+             h->preferred_device_index == ESP_RTL_SDR_BIND_ANY ? "any" : "index");
+    *out_handle = h;
+    return ESP_OK;
+}
+
+static esp_err_t stop_stream_internal(esp_rtl_sdr_handle *h, uint32_t timeout_ms);
+
+esp_err_t esp_rtl_sdr_uninstall(esp_rtl_sdr_handle_t handle)
+{
+    if (handle == nullptr) {
+        return ESP_OK;
+    }
+    if (handle->magic != kHandleMagic || handle->lock == nullptr) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    {
+        HandleLock lk(handle, kUninstallLockTicks);
+        if (!lk.ok()) {
+            return ESP_RTL_SDR_ERR_TIMEOUT;
+        }
+        if (handle->destroying) {
+            return ESP_RTL_SDR_ERR_BUSY;
+        }
+        const uint32_t depth = __atomic_load_n(&handle->in_callback_depth, __ATOMIC_SEQ_CST);
+        const TaskHandle_t cb = __atomic_load_n(&handle->callback_task, __ATOMIC_SEQ_CST);
+        if (esp_rtl_sdr_caller_is_event_callback(depth, cb, xTaskGetCurrentTaskHandle())) {
+            return ESP_RTL_SDR_ERR_REENTRANT;
+        }
+        handle->destroying = true;
+    }
+
+    usb_fault_guard_disarm();
+    (void)stop_stream_internal(handle, ESP_RTL_SDR_DEFAULT_STOP_TIMEOUT_MS);
+
+    /* Deterministic worker join (no fixed 50 ms hope). */
+    handle->join_waiter = xTaskGetCurrentTaskHandle();
+    const uint8_t expect = handle->worker_task_count;
+    handle->tasks_run = false;
+    for (uint8_t i = 0; i < expect; ++i) {
+        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500));
+    }
+    handle->join_waiter = nullptr;
+    handle->host_task = nullptr;
+    handle->client_task = nullptr;
+    handle->delivery_task = nullptr;
+    handle->worker_task_count = 0;
+
+    close_opened_device(handle);
+    retry_deferred_closes(handle);  // workers are joined: last chance before deregister
+    if (handle->client_registered) {
+        usb_host_client_deregister(handle->client);
+        handle->client_registered = false;
+    }
+    session_release(handle);
+
+    /* Host/HCD torn down (or never owned) - safe to clear stuck live_urbs. */
+    if (handle->live_urbs > 0) {
+        ESP_LOGW(TAG, "uninstall: clearing stuck live_urbs=%u after host teardown",
+                 static_cast<unsigned>(handle->live_urbs));
+        handle->live_urbs = 0;
+    }
+    free_bulk_pool(handle);
+    if (handle->ctrl_xfer) {
+        usb_host_transfer_free(handle->ctrl_xfer);
+        handle->ctrl_xfer = nullptr;
+    }
+    destroy_iq_ring(handle);
+    destroy_pull_ring_unlocked(handle);
+    if (handle->probe_q) {
+        vQueueDelete(handle->probe_q);
+        handle->probe_q = nullptr;
+    }
+
+    HandleLock lk(handle, kUninstallLockTicks);
+    handle->magic = 0;
+    handle->state = ESP_RTL_SDR_STATE_UNINSTALLED;
+    SemaphoreHandle_t lock = handle->lock;
+    handle->lock = nullptr;
+    lk.release();
+    if (handle->ctrl_sem) {
+        vSemaphoreDelete(handle->ctrl_sem);
+    }
+    if (handle->ctrl_mutex) {
+        vSemaphoreDelete(handle->ctrl_mutex);
+    }
+    if (handle->bulk_done_sem) {
+        vSemaphoreDelete(handle->bulk_done_sem);
+    }
+    if (lock) {
+        (void)xSemaphoreTake(lock, 0);
+        vSemaphoreDelete(lock);
+    }
+    delete handle;
+    return ESP_OK;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Queries                                                                    */
+/* -------------------------------------------------------------------------- */
+
+esp_rtl_sdr_state_t esp_rtl_sdr_get_state(esp_rtl_sdr_handle_t handle)
+{
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_STATE_UNINSTALLED;
+    }
+    HandleLock lk(handle, kQueryLockTicks);
+    if (!lk.ok()) {
+        return ESP_RTL_SDR_STATE_FAULT;
+    }
+    return handle->state;
+}
+
+esp_err_t esp_rtl_sdr_get_last_error(esp_rtl_sdr_handle_t handle)
+{
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    HandleLock lk(handle, kQueryLockTicks);
+    if (!lk.ok()) {
+        return ESP_RTL_SDR_ERR_TIMEOUT;
+    }
+    return handle->last_error;
+}
+
+esp_rtl_sdr_profile_t esp_rtl_sdr_get_profile(esp_rtl_sdr_handle_t handle)
+{
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_PROFILE_UNKNOWN;
+    }
+    HandleLock lk(handle, kQueryLockTicks);
+    if (!lk.ok()) {
+        return ESP_RTL_SDR_PROFILE_UNKNOWN;
+    }
+    return rtl_profile_to_public(handle->profile);
+}
+
+uint32_t esp_rtl_sdr_get_device_capabilities(esp_rtl_sdr_handle_t handle)
+{
+    if (!handle_ok(handle)) {
+        return 0;
+    }
+    HandleLock lk(handle, kQueryLockTicks);
+    if (!lk.ok()) {
+        return 0;
+    }
+    return handle->device_caps;
+}
+
+esp_err_t esp_rtl_sdr_get_device_info(esp_rtl_sdr_handle_t handle,
+                                         esp_rtl_sdr_device_info_t *out_info)
+{
+    if (out_info == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    HandleLock lk(handle, kQueryLockTicks);
+    if (!lk.ok()) {
+        return ESP_RTL_SDR_ERR_TIMEOUT;
+    }
+    *out_info = handle->info;
+    return ESP_OK;
+}
+
+esp_err_t esp_rtl_sdr_get_metrics(esp_rtl_sdr_handle_t handle,
+                                     esp_rtl_sdr_metrics_t *out_metrics)
+{
+    if (out_metrics == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    HandleLock lk(handle, kQueryLockTicks);
+    if (!lk.ok()) {
+        return ESP_RTL_SDR_ERR_TIMEOUT;
+    }
+    *out_metrics = handle->metrics;
+    out_metrics->frequency_hz = handle->frequency_hz;
+    out_metrics->sample_rate_sps = handle->sample_rate_sps;
+    if (handle->state == ESP_RTL_SDR_STATE_STREAMING && handle->stream_start_ms != 0) {
+        out_metrics->uptime_ms = now_ms() - handle->stream_start_ms;
+        if (out_metrics->uptime_ms > 0) {
+            out_metrics->effective_sps = static_cast<uint32_t>(
+                (handle->metrics.bytes_total * 500ull) / out_metrics->uptime_ms);
+        }
+    }
+    return ESP_OK;
+}
+
+esp_err_t esp_rtl_sdr_get_identity(esp_rtl_sdr_handle_t handle, esp_rtl_sdr_identity_t *out)
+{
+    if (out == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    HandleLock lk(handle, kQueryLockTicks);
+    if (!lk.ok()) {
+        return ESP_RTL_SDR_ERR_TIMEOUT;
+    }
+    esp_rtl_sdr_identity_default(out);
+    out->logical_index = handle->logical_index;
+    out->usb_addr = handle->open_addr;
+    out->parent_addr = handle->usb_parent_addr;
+    out->hub_port = handle->usb_hub_port;
+    out->enum_index = handle->enum_index;
+    out->vid = handle->info.vid;
+    out->pid = handle->info.pid;
+    std::snprintf(out->serial, sizeof(out->serial), "%s", handle->info.serial);
+    std::snprintf(out->manufacturer, sizeof(out->manufacturer), "%s", handle->info.manufacturer);
+    std::snprintf(out->product, sizeof(out->product), "%s", handle->info.product);
+    esp_rtl_sdr_format_usb_path(handle->usb_parent_addr, handle->usb_hub_port, out->usb_path,
+                                sizeof(out->usb_path));
+    out->high_speed = handle->info.high_speed;
+    out->present = handle->info.present && handle->dev != nullptr;
+    out->profile = rtl_profile_to_public(handle->profile);
+    return ESP_OK;
+}
+
+esp_err_t esp_rtl_sdr_get_logical_index(esp_rtl_sdr_handle_t handle, uint8_t *out_index)
+{
+    if (out_index == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    HandleLock lk(handle, kQueryLockTicks);
+    if (!lk.ok()) {
+        return ESP_RTL_SDR_ERR_TIMEOUT;
+    }
+    *out_index = handle->logical_index;
+    return ESP_OK;
+}
+
+esp_err_t esp_rtl_sdr_get_capture_meta(esp_rtl_sdr_handle_t handle,
+                                       esp_rtl_sdr_capture_meta_t *out)
+{
+    if (out == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    HandleLock lk(handle, kQueryLockTicks);
+    if (!lk.ok()) {
+        return ESP_RTL_SDR_ERR_TIMEOUT;
+    }
+    const uint32_t center = handle->frequency_hz != 0 ? handle->frequency_hz
+                                                      : handle->preferred_frequency_hz;
+    const uint32_t tuner = hf_direct_route(handle, center)
+                               ? center
+                               : esp_rtl_sdr_tuner_frequency_hz(center);
+    esp_rtl_sdr_fill_capture_meta(
+        out, handle->logical_index, handle->open_addr, handle->usb_hub_port, handle->iq_sequence,
+        handle->last_xfer_timestamp_us, 0, center, tuner, handle->sample_rate_sps,
+        static_cast<uint8_t>(handle->gain_mode), handle->gain_tenth_db,
+        static_cast<int>(handle->freq_correction_ppm), rtl_profile_to_public(handle->profile),
+        handle->bias_tee_want, handle->state, handle->metrics.consumer_drops,
+        handle->usb_xfer_errors, 0);
+    return ESP_OK;
+}
+
+esp_err_t esp_rtl_sdr_get_stream_stats(esp_rtl_sdr_handle_t handle,
+                                       esp_rtl_sdr_stream_stats_t *out)
+{
+    if (out == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    HandleLock lk(handle, kQueryLockTicks);
+    if (!lk.ok()) {
+        return ESP_RTL_SDR_ERR_TIMEOUT;
+    }
+    esp_rtl_sdr_stream_stats_default(out);
+    out->device_id = handle->logical_index;
+    out->bytes_received = handle->metrics.bytes_total;
+    out->slot_starve_blocks = handle->metrics.slot_starve_blocks;
+    out->ring_overrun_blocks = handle->metrics.ring_overrun_blocks;
+    out->ring_overrun_bytes = handle->metrics.ring_overrun_bytes;
+    out->pull_lock_miss_blocks = handle->metrics.pull_lock_miss_blocks;
+    out->pull_lock_miss_bytes = handle->metrics.pull_lock_miss_bytes;
+    out->bytes_consumed = handle->metrics.bytes_consumed;
+    out->ring_high_water_bytes = handle->metrics.ring_high_water;
+    out->samples_received = handle->metrics.bytes_total / 2u;
+    out->usb_transfer_count = handle->usb_xfer_count;
+    out->usb_transfer_errors = handle->usb_xfer_errors;
+    out->usb_timeouts = handle->usb_timeouts;
+    out->short_transfers = handle->metrics.short_transfers;
+    out->buffer_overruns = handle->metrics.overruns;
+    out->dropped_buffers = handle->metrics.consumer_drops;
+    out->queue_high_water = handle->queue_high_water;
+    out->last_transfer_timestamp_us = handle->last_xfer_timestamp_us;
+    if (handle->state == ESP_RTL_SDR_STATE_STREAMING && handle->stream_start_ms != 0) {
+        out->stream_uptime_ms = now_ms() - handle->stream_start_ms;
+        if (out->stream_uptime_ms > 0) {
+            out->effective_sample_rate = static_cast<uint32_t>(
+                (handle->metrics.bytes_total * 500ull) / out->stream_uptime_ms);
+        }
+    }
+    return ESP_OK;
+}
+
+esp_err_t esp_rtl_sdr_get_hub_stats(esp_rtl_sdr_handle_t handle, esp_rtl_sdr_hub_stats_t *out)
+{
+    (void)handle;
+    if (out == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    session_fill_hub_stats(out);
+    return ESP_OK;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Streaming                                                                  */
+/* -------------------------------------------------------------------------- */
+
+static esp_err_t stop_stream_internal(esp_rtl_sdr_handle *h, uint32_t timeout_ms)
+{
+    if (timeout_ms == 0) {
+        timeout_ms = ESP_RTL_SDR_DEFAULT_STOP_TIMEOUT_MS;
+    }
+    if (timeout_ms > ESP_RTL_SDR_MAX_TIMEOUT_MS) {
+        timeout_ms = ESP_RTL_SDR_MAX_TIMEOUT_MS;
+    }
+
+    /* Stop owns the same EP0 window as live retune/sideband, so a queued
+     * bias ON can never race the final OFF cleanup. */
+    const int64_t deadline_us = esp_timer_get_time() +
+                                static_cast<int64_t>(timeout_ms) * 1000;
+    while (h->ep0_sideband_busy.exchange(true)) {
+        if (esp_timer_get_time() >= deadline_us) return ESP_RTL_SDR_ERR_TIMEOUT;
+        vTaskDelay(1);
+    }
+
+    const bool was_streaming = h->streaming || h->state == ESP_RTL_SDR_STATE_STREAMING ||
+                               h->state == ESP_RTL_SDR_STATE_STOPPING;
+    h->state = ESP_RTL_SDR_STATE_STOPPING;
+    h->pause_resubmit = true;
+    h->streaming = false;
+    h->frontend_applied_valid = false;
+    h->pending_retune_hz = 0;
+    h->pending_gain = false;
+    h->pending_gain_mode = false;
+    h->pending_bias = false;
+    rtl_profile_clear_bias_request(h->bias_tee_want);
+    h->pending_rtl_agc = false;
+    h->pending_bandwidth = false;
+    h->bandwidth_applied_valid = false;
+    h->bandwidth_requested_hz = 0;
+
+    /* Same order as bulk_pause_and_drain (shared drain_live_urbs): poll natural
+     * completions first, halt/flush/clear only if still live, poll again.
+     * stop clears streaming before drain, so call the helper directly (pause
+     * early-returns when !streaming). Never free_bulk_pool while live_urbs>0
+     * — that races Tab5 DWC HCD (_buffer_parse_bulk desc_status assert) on
+     * band-switch stop->start (e.g. POCSAG). */
+    uint32_t poll_ms = 800;
+    uint32_t flush_ms = 300;
+    if (timeout_ms < poll_ms + flush_ms) {
+        flush_ms = timeout_ms / 4;
+        poll_ms = timeout_ms - flush_ms;
+    }
+    const bool drained = drain_live_urbs(h, poll_ms, flush_ms);
+
+    if (drained) {
+        /* Hygiene for next start after live_urbs is verified 0. */
+        if (h->bulk_done_sem != nullptr) {
+            while (xSemaphoreTake(h->bulk_done_sem, 0) == pdTRUE) {
+            }
+        }
+        h->live_urbs = 0;
+        h->pause_resubmit = false;
+    } else {
+        ESP_LOGW(TAG, "stop: drain timeout live_urbs=%u; skip free_bulk_pool",
+                 static_cast<unsigned>(h->live_urbs));
+        /* Keep pause_resubmit so late bulk_cb does not resubmit. */
+    }
+
+    if (drained && h->iface_claimed && h->dev != nullptr) {
+        run_cleanup_best_effort(h);
+        usb_host_interface_release(h->client, h->dev, 0);
+        h->iface_claimed = false;
+    }
+
+    if (drained) {
+        free_bulk_pool(h);
+        /* Only safe once the bulk pool is gone. The producer no longer takes
+         * pull_mux, so resetting the indices while a URB is still in flight
+         * would race the completion callback: the indices stay in range, but
+         * occupancy and ring contents become meaningless. If we did not
+         * drain, leave the ring alone - stream start resets it before the
+         * first URB is submitted. */
+        pull_ring_reset(h);
+    }
+    h->stream_start_ms = 0;
+    if (drained) {
+        h->state = ESP_RTL_SDR_STATE_IDLE;
+        set_error_unlocked(h, ESP_OK);
+    } else {
+        h->state = ESP_RTL_SDR_STATE_FAULT;
+        set_error_unlocked(h, ESP_RTL_SDR_ERR_TIMEOUT);
+    }
+
+    h->ep0_sideband_busy = false;
+    if (was_streaming && !h->destroying) {
+        esp_rtl_sdr_event_cb_t cb = h->cfg.event_cb;
+        void *ctx = h->cfg.event_ctx;
+        if (cb) {
+            emit_after_unlock(h, ESP_RTL_SDR_EVT_STOPPED, nullptr, cb, ctx);
+        }
+    }
+    return drained ? ESP_OK : ESP_RTL_SDR_ERR_TIMEOUT;
+}
+
+esp_err_t esp_rtl_sdr_start(esp_rtl_sdr_handle_t handle,
+                               const esp_rtl_sdr_stream_config_t *stream)
+{
+    if (stream == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+
+    /* Fill zeros from preferred LO/rate (Phase 1 desktop-shaped set_* APIs). */
+    esp_rtl_sdr_stream_config_t local = *stream;
+    {
+        HandleLock lk(handle, kQueryLockTicks);
+        if (lk.ok()) {
+            if (local.sample_rate_sps == 0) {
+                local.sample_rate_sps = handle->preferred_sample_rate_sps;
+            }
+            if (local.preset == ESP_RTL_SDR_PRESET_CUSTOM_HZ && local.frequency_hz == 0) {
+                local.frequency_hz = handle->preferred_frequency_hz;
+            }
+        }
+    }
+
+    esp_err_t verr = esp_rtl_sdr_stream_config_validate(&local);
+    if (verr != ESP_OK) {
+        HandleLock lk(handle, kQueryLockTicks);
+        if (lk.ok()) {
+            set_error_unlocked(handle, verr);
+        }
+        return verr;
+    }
+    uint32_t exact_sps = 0;
+    if (!esp_rtl_sdr_quantize_sample_rate(local.sample_rate_sps, &exact_sps)) {
+        HandleLock lk(handle, kQueryLockTicks);
+        if (lk.ok()) {
+            set_error_unlocked(handle, ESP_RTL_SDR_ERR_BAD_RATE);
+        }
+        return ESP_RTL_SDR_ERR_BAD_RATE;
+    }
+    local.sample_rate_sps = exact_sps;
+
+    uint32_t freq = 0;
+    verr = resolve_stream_frequency(&local, &freq);
+    if (verr != ESP_OK) {
+        return verr;
+    }
+
+    HandleLock lk(handle);
+    if (!lk.ok()) {
+        return ESP_RTL_SDR_ERR_TIMEOUT;
+    }
+    esp_err_t re = check_not_reentrant(handle);
+    if (re != ESP_OK) {
+        set_error_unlocked(handle, re);
+        return re;
+    }
+    if (handle->state == ESP_RTL_SDR_STATE_FAULT) {
+        set_error_unlocked(handle, ESP_RTL_SDR_ERR_FAULT);
+        return ESP_RTL_SDR_ERR_FAULT;
+    }
+    if (handle->state != ESP_RTL_SDR_STATE_IDLE) {
+        /* STREAMING / STOPPING / STARTING — no concurrent start. */
+        set_error_unlocked(handle, ESP_RTL_SDR_ERR_BUSY);
+        return ESP_RTL_SDR_ERR_BUSY;
+    }
+    if (handle->dev == nullptr || !handle->info.present) {
+        set_error_unlocked(handle, ESP_RTL_SDR_ERR_NO_DEVICE);
+        return ESP_RTL_SDR_ERR_NO_DEVICE;
+    }
+    if (handle->profile == RtlProfileId::Unknown) {
+        set_error_unlocked(handle, ESP_RTL_SDR_ERR_UNSUPPORTED_DEVICE);
+        return ESP_RTL_SDR_ERR_UNSUPPORTED_DEVICE;
+    }
+    if (!rtl_profile_supports_stream(handle->profile)) {
+        set_error_unlocked(handle, ESP_RTL_SDR_ERR_UNSUPPORTED);
+        return ESP_RTL_SDR_ERR_UNSUPPORTED;
+    }
+    if (!rtl_profile_supports_rf_hz(handle->profile, freq)) {
+        set_error_unlocked(handle, ESP_RTL_SDR_ERR_BAD_FREQ);
+        return ESP_RTL_SDR_ERR_BAD_FREQ;
+    }
+    const bool mirics = handle->profile == RtlProfileId::Rsp1;
+    if (mirics && (!rsp1::factor(exact_sps) || handle->cfg.delivery_mode != ESP_RTL_SDR_DELIVERY_READ ||
+                   handle->cfg.transfer_bytes % 1024)) return ESP_ERR_NOT_SUPPORTED;
+    handle->state = ESP_RTL_SDR_STATE_STARTING;
+
+    /* USB work without holding API mutex across long EP0 sequences */
+    lk.release();
+
+    esp_err_t ret = ESP_OK;
+    do {
+        ret = usb_host_interface_claim(handle->client, handle->dev, 0, mirics ? 3 : 0);
+        if (ret != ESP_OK) {
+            if (mirics) RTL_LOGE(handle, "RSP1 bulk claim alt=3 failed: %s",esp_err_to_name(ret));
+            ret = ESP_RTL_SDR_ERR_USB;
+            break;
+        }
+        handle->iface_claimed = true;
+
+        if (mirics) {
+            ret = rsp_init(handle, freq, exact_sps);
+            if (ret != ESP_OK) break;
+        } else {
+
+            if (rtl_profile_uses_r820t2_i2c_remap(handle->profile)) {
+                /* Shared R820-family addressing, independently captured board
+                 * differences. Nooelec's 2026-09-30 PC captures cover Q mode,
+                 * gain and bandwidth; ESP32-P4 acceptance remains open.
+                 *
+                 * Blog V3 is soak-verified as of 2026-09-21: 1.62 GB at
+                 * 1.024 MS/s over 787 s, concurrently with a Blog V4 at
+                 * 2.4 MS/s behind an external USB hub, with usb_transfer_errors
+                 * = 0 and IQ age never above 5 ms. Measured rate 2.06 MB/s
+                 * against 2.048 nominal. Zero init records were rejected.
+                 *
+                 * This older V3 soak is not Nooelec ESP32-P4 validation. */
+                if (handle->profile == RtlProfileId::BlogV3) {
+                    ESP_LOGI(TAG,
+                             "%s: R820T2 stream (I2C 0x34 remap); soak-verified "
+                             "2026-09-21 (1.62 GB, 787 s, 0 usb errors)",
+                             rtl_profile_name(handle->profile));
+                } else if (handle->profile == RtlProfileId::BlogV4L) {
+                    /* Separate captured V4L upconverter route, not V3 direct Q. */
+                    ESP_LOGI(TAG,
+                             "%s: R828S on the shared R820T2 stream path "
+                             "(I2C 0x34 remap); measured HF upconverter route",
+                             rtl_profile_name(handle->profile));
+                } else {
+                    ESP_LOGW(TAG,
+                             "%s: PC-captured 2026-09-30 (I2C 0x34, direct Q); "
+                             "ESP32-P4 acceptance pending",
+                             rtl_profile_name(handle->profile));
+                }
+            }
+            ret = run_init_table(handle);
+            if (ret != ESP_OK) {
+                break;
+            }
+            /* A reused handle never carries an ON request across attachments. */
+            if ((handle->device_caps & ESP_RTL_SDR_CAP_BIAS_TEE) != 0) {
+                ret = run_bias_gpio_records(handle, false);
+                if (ret != ESP_OK) break;
+            }
+            ret = run_sample_rate(handle, local.sample_rate_sps);
+            if (ret != ESP_OK) {
+                break;
+            }
+            const bool cold_tuner_reinit =
+                rtl_profile_needs_cold_tuner_reinit(handle->profile, freq);
+            if (cold_tuner_reinit) {
+                ret = run_records(handle, kBlogV3TunerRepeaterOn,
+                                  std::size(kBlogV3TunerRepeaterOn));
+                if (ret == ESP_OK) {
+                    ret = run_v3_tuner_reinit(handle);
+                }
+                if (ret != ESP_OK) {
+                    break;
+                }
+            }
+            if (!rtl_profile_uses_v3_direct_sampling(handle->profile, freq)) {
+                ret = run_profile_demod_if_restore(handle);
+                if (ret != ESP_OK) {
+                    break;
+                }
+            }
+            if (cold_tuner_reinit) {
+                ret = run_records(handle, kBlogV3TunerRepeaterOn,
+                                  std::size(kBlogV3TunerRepeaterOn));
+                if (ret != ESP_OK) {
+                    break;
+                }
+                ret = run_nooelec_gain_restore(handle);
+                if (ret != ESP_OK) {
+                    break;
+                }
+            }
+            /* V3c and Nooelec cold captures use 3.57 MHz. Only an explicit
+             * bandwidth request switches Nooelec to its captured variable IF;
+             * AUTO is 1.815 MHz there, unlike the older V3c AUTO policy. */
+            if (rtl_profile_demod_if_restore_hz(handle->profile) == 0 &&
+                local.sample_rate_sps == ESP_RTL_SDR_RATE_2400K &&
+                measured_tuner_bandwidth_count(handle->profile, freq, hf_direct_route(handle, freq)) != 0) {
+                ret = apply_bandwidth_transaction(handle, freq, 0);
+            } else {
+                ret = run_profile_tune(handle, freq, 0);
+                if (ret == ESP_OK) ret = run_band_frontend(handle, freq);
+            }
+            if (ret != ESP_OK) {
+                break;
+            }
+
+        } // RTL2832U initialization
+
+        if (esp_rtl_sdr_delivery_mode_uses_callback_iq(handle->cfg.delivery_mode)) {
+            ret = ensure_ring(handle, handle->cfg.transfer_bytes);
+            if (ret != ESP_OK) {
+                RTL_LOGE(handle, "callback I/Q ring allocation failed: %s", esp_err_to_name(ret));
+                break;
+            }
+        }
+        /* Allocate the pull ring before the first URB is submitted.
+         *
+         * It used to be lazy - created on the first IQ push or the first
+         * read() - which left a window at stream start where blocks arrived
+         * with nowhere to go. Every stream start therefore shed a burst of
+         * buffers before settling: measured at 999,424 bytes (61 x 16 KiB)
+         * on one receiver at boot, with zero drops afterwards. It looked
+         * like an ongoing fault because the counter is cumulative.
+         *
+         * bulk_cb's read-only fast path also needs pull_buf to exist, or it
+         * falls back to the slow queue path for exactly those first blocks -
+         * the ones least able to afford it.
+         *
+         * CALLBACK-only still never allocates the large buffer. */
+        if (esp_rtl_sdr_delivery_mode_uses_read(handle->cfg.delivery_mode)) {
+            const esp_err_t pr = ensure_pull_ring(handle);
+            if (pr != ESP_OK) {
+                RTL_LOGE(handle, "pull ring alloc failed: %s",
+                         esp_err_to_name(pr));
+                ret = pr;
+                break;
+            }
+            pull_ring_reset(handle);
+        }
+        ret = alloc_bulk_pool(handle, static_cast<uint32_t>(handle->cfg.transfer_count),
+                              static_cast<uint32_t>(handle->cfg.transfer_bytes));
+        if (ret != ESP_OK) {
+            break;
+        }
+
+        if (handle->delivery_task == nullptr) {
+            handle->tasks_run = true;
+            char del_name[12];
+            std::snprintf(del_name, sizeof(del_name), "rtl_iq%u",
+                          static_cast<unsigned>(handle->logical_index));
+            if (xTaskCreatePinnedToCore(delivery_task_fn, del_name, 6144, handle,
+                                        kDeliveryPrio, &handle->delivery_task,
+                                        kDeliveryCore) != pdPASS) {
+                RTL_LOGE(handle, "I/Q worker task allocation failed");
+                ret = ESP_ERR_NO_MEM;
+                break;
+            }
+            handle->worker_task_count++;
+        }
+
+        handle->frequency_hz = freq;
+        handle->sample_rate_sps = local.sample_rate_sps;
+        handle->preferred_frequency_hz = freq;
+        handle->preferred_sample_rate_sps = local.sample_rate_sps;
+        handle->metrics.frequency_hz = freq;
+        handle->metrics.sample_rate_sps = local.sample_rate_sps;
+        handle->metrics.bytes_total = 0;
+        handle->metrics.bytes_consumed = 0;
+        handle->metrics.slot_starve_blocks = 0;
+        handle->metrics.ring_overrun_blocks = 0;
+        handle->metrics.ring_overrun_bytes = 0;
+        handle->metrics.pull_lock_miss_blocks = 0;
+        handle->metrics.pull_lock_miss_bytes = 0;
+        handle->metrics.ring_high_water = 0;
+        handle->metrics.blocks_total = 0;
+        handle->metrics.overruns = 0;
+        handle->metrics.consumer_drops = 0;
+        handle->metrics.short_transfers = 0;
+        handle->usb_xfer_count = 0;
+        handle->usb_xfer_errors = 0;
+        handle->usb_timeouts = 0;
+        handle->queue_high_water = 0;
+        handle->last_xfer_timestamp_us = 0;
+        handle->iq_sequence = 0;
+        handle->stream_start_ms = now_ms();
+        RTL_LOGI(handle, "stream start freq=%u sps=%u urbs=%ux%u",
+                 static_cast<unsigned>(freq), static_cast<unsigned>(local.sample_rate_sps),
+                 static_cast<unsigned>(handle->cfg.transfer_count),
+                 static_cast<unsigned>(handle->cfg.transfer_bytes));
+        handle->pending_retune_hz = 0;
+        handle->retune_busy = false;
+        handle->pause_resubmit = false;
+        handle->live_urbs = 0;
+        handle->health_emit_blocks = 0;
+        handle->last_emitted_health = ESP_RTL_SDR_HEALTH_UNKNOWN;
+        handle->streaming = true;
+
+        for (uint32_t i = 0; i < handle->bulk_num; ++i) {
+            ret = usb_host_transfer_submit(handle->bulk[i]);
+            if (ret != ESP_OK) {
+                handle->streaming = false;
+                ret = ESP_RTL_SDR_ERR_USB;
+                break;
+            }
+            handle->live_urbs++;
+        }
+        if (mirics && ret == ESP_OK) {
+            ret = rsp_control(handle, 0x43);
+            RTL_LOGI(handle, "RSP1 stream command=%s",esp_err_to_name(ret));
+        }
+        if (ret != ESP_OK) {
+            break;
+        }
+
+        esp_rtl_sdr_event_cb_t cb = nullptr;
+        void *ctx = nullptr;
+        {
+            HandleLock lk2(handle);
+            if (lk2.ok()) {
+                handle->state = ESP_RTL_SDR_STATE_STREAMING;
+                set_error_unlocked(handle, ESP_OK);
+                cb = handle->cfg.event_cb;
+                ctx = handle->cfg.event_ctx;
+            }
+        }
+        if (cb) {
+            emit_after_unlock(handle, ESP_RTL_SDR_EVT_STREAM_STARTED, nullptr, cb, ctx);
+        }
+        /* The tuner is reprogrammed from scratch on a stream start, so any
+         * cached register values from a previous session are stale. */
+        handle->tuner_reg_known = 0;
+        ESP_LOGI(TAG, "stream start freq=%u exact_rate=%u urbs=%ux%u",
+                 static_cast<unsigned>(freq), static_cast<unsigned>(exact_sps),
+                 static_cast<unsigned>(handle->bulk_num),
+                 static_cast<unsigned>(handle->bulk_len));
+        return ESP_OK;
+    } while (0);
+
+    (void)stop_stream_internal(handle, 1000);
+    HandleLock lk3(handle);
+    if (lk3.ok()) {
+        set_error_unlocked(handle, ret);
+        if (ret == ESP_RTL_SDR_ERR_USB) {
+            handle->state = ESP_RTL_SDR_STATE_FAULT;
+        } else {
+            handle->state = ESP_RTL_SDR_STATE_IDLE;
+        }
+    }
+    return ret;
+}
+
+esp_err_t esp_rtl_sdr_retune_hz(esp_rtl_sdr_handle_t handle, uint32_t frequency_hz)
+{
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    uint32_t q = 0;
+    if (!esp_rtl_sdr_normalize_frequency(frequency_hz, &q)) {
+        return ESP_RTL_SDR_ERR_BAD_FREQ;
+    }
+
+    /*
+     * Always queue the LO. If called from the event callback, apply is deferred to
+     * the delivery task (true async). From an app task, apply immediately.
+     */
+    bool from_callback = false;
+    {
+        HandleLock lk(handle, kQueryLockTicks);
+        if (!lk.ok()) {
+            return ESP_RTL_SDR_ERR_TIMEOUT;
+        }
+        if (handle->state != ESP_RTL_SDR_STATE_STREAMING || !handle->streaming) {
+            set_error_unlocked(handle, ESP_RTL_SDR_ERR_NOT_STREAMING);
+            return ESP_RTL_SDR_ERR_NOT_STREAMING;
+        }
+        if (!rtl_profile_supports_rf_hz(handle->profile, q)) {
+            set_error_unlocked(handle, ESP_RTL_SDR_ERR_BAD_FREQ);
+            return ESP_RTL_SDR_ERR_BAD_FREQ;
+        }
+        handle->pending_retune_hz = q;
+        {
+            const uint32_t depth = __atomic_load_n(&handle->in_callback_depth, __ATOMIC_SEQ_CST);
+            const TaskHandle_t cb = __atomic_load_n(&handle->callback_task, __ATOMIC_SEQ_CST);
+            from_callback =
+                esp_rtl_sdr_caller_is_event_callback(depth, cb, xTaskGetCurrentTaskHandle());
+        }
+        set_error_unlocked(handle, ESP_OK);
+    }
+
+    if (from_callback) {
+        /* Delivery task will drain bulks + EP0 + EVT_RETUNED. */
+        return ESP_OK;
+    }
+
+    return apply_pending_retune(handle);
+}
+
+esp_err_t esp_rtl_sdr_stop(esp_rtl_sdr_handle_t handle, uint32_t timeout_ms)
+{
+    if (handle == nullptr) {
+        return ESP_OK;
+    }
+    if (!handle_live(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    {
+        HandleLock lk(handle);
+        if (!lk.ok()) {
+            return ESP_RTL_SDR_ERR_TIMEOUT;
+        }
+        if (!handle->destroying) {
+            esp_err_t re = check_not_reentrant(handle);
+            if (re != ESP_OK) {
+                set_error_unlocked(handle, re);
+                return re;
+            }
+        }
+        if (handle->state == ESP_RTL_SDR_STATE_IDLE ||
+            handle->state == ESP_RTL_SDR_STATE_UNINSTALLED) {
+            return ESP_OK;
+        }
+        if (handle->state == ESP_RTL_SDR_STATE_STARTING) {
+            set_error_unlocked(handle, ESP_RTL_SDR_ERR_BUSY);
+            return ESP_RTL_SDR_ERR_BUSY;
+        }
+    }
+    return stop_stream_internal(handle, timeout_ms);
+}
+
+esp_err_t esp_rtl_sdr_reset(esp_rtl_sdr_handle_t handle)
+{
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    HandleLock lk(handle);
+    if (!lk.ok()) {
+        return ESP_RTL_SDR_ERR_TIMEOUT;
+    }
+    if (handle->state == ESP_RTL_SDR_STATE_STREAMING ||
+        handle->state == ESP_RTL_SDR_STATE_STOPPING ||
+        handle->state == ESP_RTL_SDR_STATE_STARTING) {
+        set_error_unlocked(handle, ESP_RTL_SDR_ERR_BUSY);
+        return ESP_RTL_SDR_ERR_BUSY;
+    }
+    /* After timed-out stop (FAULT, live_urbs>0, pool kept): refuse reset so
+     * start cannot alloc_bulk_pool -> free_bulk_pool orphan the old array
+     * while callbacks may still fire. Caller should retry stop until drain. */
+    if (handle->live_urbs > 0) {
+        set_error_unlocked(handle, ESP_RTL_SDR_ERR_BUSY);
+        return ESP_RTL_SDR_ERR_BUSY;
+    }
+    /* live_urbs==0 but pool still allocated (e.g. odd FAULT path): free it. */
+    if (handle->bulk != nullptr) {
+        free_bulk_pool(handle);
+    }
+    handle->state = ESP_RTL_SDR_STATE_IDLE;
+    std::memset(&handle->metrics, 0, sizeof(handle->metrics));
+    set_error_unlocked(handle, ESP_OK);
+    return ESP_OK;
+}
+
+esp_err_t esp_rtl_sdr_release_iq_block(esp_rtl_sdr_handle_t handle,
+                                          const esp_rtl_sdr_iq_block_t *block)
+{
+    if (block == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    (void)handle;
+    return ESP_OK;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Phase 1 — desktop-shaped ergonomics                                        */
+/* -------------------------------------------------------------------------- */
+
+esp_err_t esp_rtl_sdr_set_center_freq(esp_rtl_sdr_handle_t handle, uint32_t frequency_hz)
+{
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    uint32_t q = 0;
+    if (frequency_hz == 0 || !esp_rtl_sdr_normalize_frequency(frequency_hz, &q)) {
+        return ESP_RTL_SDR_ERR_BAD_FREQ;
+    }
+
+    bool streaming = false;
+    {
+        HandleLock lk(handle, kQueryLockTicks);
+        if (!lk.ok()) {
+            return ESP_RTL_SDR_ERR_TIMEOUT;
+        }
+        esp_err_t re = check_not_reentrant(handle);
+        if (re != ESP_OK) {
+            set_error_unlocked(handle, re);
+            return re;
+        }
+        handle->preferred_frequency_hz = q;
+        streaming = handle->state == ESP_RTL_SDR_STATE_STREAMING && handle->streaming;
+        if (!streaming) {
+            handle->frequency_hz = q;
+            handle->metrics.frequency_hz = q;
+            set_error_unlocked(handle, ESP_OK);
+            return ESP_OK;
+        }
+    }
+    return esp_rtl_sdr_retune_hz(handle, q);
+}
+
+esp_err_t esp_rtl_sdr_get_center_freq(esp_rtl_sdr_handle_t handle, uint32_t *out_hz)
+{
+    if (out_hz == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    HandleLock lk(handle, kQueryLockTicks);
+    if (!lk.ok()) {
+        return ESP_RTL_SDR_ERR_TIMEOUT;
+    }
+    *out_hz = handle->frequency_hz != 0 ? handle->frequency_hz : handle->preferred_frequency_hz;
+    return ESP_OK;
+}
+
+esp_err_t esp_rtl_sdr_set_sample_rate(esp_rtl_sdr_handle_t handle, uint32_t sample_rate_sps)
+{
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    uint32_t exact = 0;
+    if (!esp_rtl_sdr_quantize_sample_rate(sample_rate_sps, &exact)) {
+        return ESP_RTL_SDR_ERR_BAD_RATE;
+    }
+    HandleLock lk(handle);
+    if (!lk.ok()) {
+        return ESP_RTL_SDR_ERR_TIMEOUT;
+    }
+    esp_err_t re = check_not_reentrant(handle);
+    if (re != ESP_OK) {
+        set_error_unlocked(handle, re);
+        return re;
+    }
+    if (handle->state == ESP_RTL_SDR_STATE_STREAMING ||
+        handle->state == ESP_RTL_SDR_STATE_STOPPING) {
+        set_error_unlocked(handle, ESP_RTL_SDR_ERR_BUSY);
+        return ESP_RTL_SDR_ERR_BUSY;
+    }
+    handle->preferred_sample_rate_sps = exact;
+    handle->sample_rate_sps = exact;
+    handle->metrics.sample_rate_sps = exact;
+    set_error_unlocked(handle, ESP_OK);
+    return ESP_OK;
+}
+
+esp_err_t esp_rtl_sdr_get_sample_rate(esp_rtl_sdr_handle_t handle, uint32_t *out_sps)
+{
+    if (out_sps == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    HandleLock lk(handle, kQueryLockTicks);
+    if (!lk.ok()) {
+        return ESP_RTL_SDR_ERR_TIMEOUT;
+    }
+    *out_sps =
+        handle->sample_rate_sps != 0 ? handle->sample_rate_sps : handle->preferred_sample_rate_sps;
+    return ESP_OK;
+}
+
+esp_err_t esp_rtl_sdr_read(esp_rtl_sdr_handle_t handle, uint8_t *out_buf, size_t max_bytes,
+                           uint32_t timeout_ms, size_t *out_bytes)
+{
+    if (out_buf == nullptr || out_bytes == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *out_bytes = 0;
+    max_bytes &= ~size_t{1}; /* even only */
+    if (max_bytes == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+
+    {
+        HandleLock lk(handle, kQueryLockTicks);
+        if (!lk.ok()) {
+            return ESP_RTL_SDR_ERR_TIMEOUT;
+        }
+        if (handle->state != ESP_RTL_SDR_STATE_STREAMING || !handle->streaming) {
+            set_error_unlocked(handle, ESP_RTL_SDR_ERR_NOT_STREAMING);
+            return ESP_RTL_SDR_ERR_NOT_STREAMING;
+        }
+        if (!esp_rtl_sdr_delivery_mode_uses_read(handle->cfg.delivery_mode)) {
+            set_error_unlocked(handle, ESP_RTL_SDR_ERR_UNSUPPORTED);
+            return ESP_RTL_SDR_ERR_UNSUPPORTED;
+        }
+    }
+
+    /* Lazy allocate pull ring on first read if IQ has not filled it yet. */
+    {
+        esp_err_t pr = ensure_pull_ring(handle);
+        if (pr != ESP_OK) {
+            HandleLock lk(handle, kQueryLockTicks);
+            if (lk.ok()) {
+                set_error_unlocked(handle, pr);
+            }
+            return pr;
+        }
+    }
+
+    {
+        HandleLock lk(handle, kQueryLockTicks);
+        if (!lk.ok()) {
+            return ESP_RTL_SDR_ERR_TIMEOUT;
+        }
+        if (handle->pull_buf == nullptr || handle->pull_mux == nullptr) {
+            set_error_unlocked(handle, ESP_RTL_SDR_ERR_NOT_READY);
+            return ESP_RTL_SDR_ERR_NOT_READY;
+        }
+    }
+
+    const TickType_t deadline =
+        timeout_ms == 0 ? 0 : (xTaskGetTickCount() + pdMS_TO_TICKS(timeout_ms));
+    size_t copied = 0;
+
+    for (;;) {
+        /* Consumer half of the SPSC ring: reads pull_w, owns pull_r, takes
+         * no lock. The producer runs in the USB completion callback, so any
+         * lock here would be waited on from a context ESP-IDF says must not
+         * block. */
+        {
+            const size_t r = handle->pull_r.load(std::memory_order_relaxed);
+            const size_t w = handle->pull_w.load(std::memory_order_acquire);
+            const size_t used = (w >= r) ? (w - r) : (handle->pull_cap - r + w);
+            size_t want = max_bytes - copied;
+            size_t n = (want < used) ? want : used;
+            n &= ~(size_t)1;            /* keep CU8 I/Q pairs together */
+            if (n > 0) {
+                const size_t first = handle->pull_cap - r;
+                const size_t c1 = (n < first) ? n : first;
+                std::memcpy(out_buf + copied, handle->pull_buf + r, c1);
+                if (n > c1) {
+                    std::memcpy(out_buf + copied + c1, handle->pull_buf, n - c1);
+                }
+                /* Release: the copy must complete before the producer sees
+                 * the space freed. */
+                handle->pull_r.store((r + n) % handle->pull_cap,
+                                     std::memory_order_release);
+                copied += n;
+                handle->metrics.bytes_consumed += n;
+            }
+        }
+
+        if (copied > 0) {
+            *out_bytes = copied;
+            return ESP_OK;
+        }
+        if (timeout_ms == 0) {
+            return ESP_RTL_SDR_ERR_TIMEOUT;
+        }
+        TickType_t wait = pdMS_TO_TICKS(20);
+        if (deadline > xTaskGetTickCount()) {
+            const TickType_t left = deadline - xTaskGetTickCount();
+            if (left < wait) {
+                wait = left;
+            }
+        } else {
+            return ESP_RTL_SDR_ERR_TIMEOUT;
+        }
+        if (handle->pull_sem != nullptr) {
+            (void)xSemaphoreTake(handle->pull_sem, wait);
+        } else {
+            vTaskDelay(wait);
+        }
+        if (xTaskGetTickCount() >= deadline) {
+            return ESP_RTL_SDR_ERR_TIMEOUT;
+        }
+    }
+    return copied > 0 ? ESP_OK : ESP_RTL_SDR_ERR_TIMEOUT;
+}
+
+esp_err_t esp_rtl_sdr_start_hz(esp_rtl_sdr_handle_t handle, uint32_t frequency_hz,
+                               uint32_t sample_rate_sps)
+{
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    esp_rtl_sdr_stream_config_t st;
+    esp_rtl_sdr_stream_config_default(&st);
+    st.preset = ESP_RTL_SDR_PRESET_CUSTOM_HZ;
+    st.frequency_hz = frequency_hz;
+    st.sample_rate_sps = sample_rate_sps;
+    /* Zeros filled from preferred inside start(). */
+    return esp_rtl_sdr_start(handle, &st);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Phase 2 — ppm + multi-device                                               */
+/* -------------------------------------------------------------------------- */
+
+esp_err_t esp_rtl_sdr_set_freq_correction(esp_rtl_sdr_handle_t handle, int ppm)
+{
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    if (ppm < ESP_RTL_SDR_PPM_MIN || ppm > ESP_RTL_SDR_PPM_MAX) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    bool streaming = false;
+    uint32_t freq = 0;
+    {
+        HandleLock lk(handle);
+        if (!lk.ok()) {
+            return ESP_RTL_SDR_ERR_TIMEOUT;
+        }
+        esp_err_t re = check_not_reentrant(handle);
+        if (re != ESP_OK) {
+            set_error_unlocked(handle, re);
+            return re;
+        }
+        handle->freq_correction_ppm = ppm;
+        streaming = handle->state == ESP_RTL_SDR_STATE_STREAMING && handle->streaming;
+        freq = handle->frequency_hz != 0 ? handle->frequency_hz : handle->preferred_frequency_hz;
+        set_error_unlocked(handle, ESP_OK);
+    }
+    /* Re-apply LO so correction takes effect immediately while streaming. */
+    if (streaming && freq != 0) {
+        return esp_rtl_sdr_retune_hz(handle, freq);
+    }
+    return ESP_OK;
+}
+
+esp_err_t esp_rtl_sdr_get_freq_correction(esp_rtl_sdr_handle_t handle, int *out_ppm)
+{
+    if (out_ppm == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    HandleLock lk(handle, kQueryLockTicks);
+    if (!lk.ok()) {
+        return ESP_RTL_SDR_ERR_TIMEOUT;
+    }
+    *out_ppm = static_cast<int>(handle->freq_correction_ppm);
+    return ESP_OK;
+}
+
+esp_err_t esp_rtl_sdr_usb_device_count(size_t *out_count)
+{
+    if (out_count == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *out_count = 0;
+    uint8_t addrs[ESP_RTL_SDR_MAX_DEVICES * 4];
+    int n = 0;
+    const esp_err_t ret = usb_host_device_addr_list_fill(sizeof(addrs), addrs, &n);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    if (n > 0) {
+        *out_count = static_cast<size_t>(n);
+    }
+    return ESP_OK;
+}
+
+/* USB 2.0 ch11 hub class. Not pulled from usb_types_ch11.h so this builds
+ * against IDF versions that keep those headers private. */
+static constexpr uint8_t kHubClass           = 0x09;
+static constexpr uint8_t kReqTypeSetPortFeat = 0x23; /* host->dev, class, other */
+static constexpr uint8_t kReqClearFeature    = 0x01;
+static constexpr uint8_t kReqSetFeature      = 0x03;
+static constexpr uint16_t kFeatPortPower     = 8;
+
+esp_err_t esp_rtl_sdr_hub_port_power_cycle(esp_rtl_sdr_handle_t handle, uint32_t off_ms)
+{
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    esp_rtl_sdr_handle *h = handle;
+    if (h->client == nullptr) {
+        return ESP_RTL_SDR_ERR_NOT_READY;
+    }
+    if (off_ms == 0) {
+        off_ms = 300;
+    }
+
+    uint8_t addrs[ESP_RTL_SDR_MAX_DEVICES * 4];
+    int n = 0;
+    if (usb_host_device_addr_list_fill(sizeof(addrs), addrs, &n) != ESP_OK || n <= 0) {
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    int hubs = 0;
+    for (int i = 0; i < n; ++i) {
+        usb_device_handle_t dev = nullptr;
+        if (usb_host_device_open(h->client, addrs[i], &dev) != ESP_OK) {
+            continue;
+        }
+        const usb_device_desc_t *dd = nullptr;
+        if (usb_host_get_device_descriptor(dev, &dd) != ESP_OK || dd == nullptr ||
+            dd->bDeviceClass != kHubClass) {
+            close_device_safely(h, dev);
+            continue;
+        }
+
+        /* bNbrPorts lives in the hub descriptor. Reading it needs another
+         * class request, and a wrong port number is harmless (the hub
+         * stalls it), so probe a fixed small range instead of adding a
+         * descriptor round trip to a recovery path. */
+        const uint8_t kMaxPorts = 8;
+        /* Report which ports actually accept the request.
+         *
+         * These results used to be discarded, which made it impossible to
+         * tell a hub that implements per-port power switching from one that
+         * merely advertises it. That matters: when the cycle ran, only ONE
+         * downstream device disappeared, and on a hub reporting "all ports
+         * power at once" a real power drop should take every one of them.
+         * So either the hub ignores PORT_POWER or most of these requests
+         * fail - and until they are logged, nobody knows which. */
+        uint8_t off_ok = 0, on_ok = 0;
+        ESP_LOGW(TAG, "hub at addr %u: dropping downstream port power for %u ms",
+                 static_cast<unsigned>(addrs[i]), static_cast<unsigned>(off_ms));
+        for (uint8_t port = 1; port <= kMaxPorts; ++port) {
+            if (ctrl_submit_device(h, dev, kReqTypeSetPortFeat, kReqClearFeature,
+                                   kFeatPortPower, port, nullptr, 0, true) == ESP_OK) {
+                off_ok++;
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(off_ms));
+        for (uint8_t port = 1; port <= kMaxPorts; ++port) {
+            if (ctrl_submit_device(h, dev, kReqTypeSetPortFeat, kReqSetFeature,
+                                   kFeatPortPower, port, nullptr, 0, true) == ESP_OK) {
+                on_ok++;
+            }
+        }
+        ESP_LOGW(TAG, "hub at addr %u: PORT_POWER accepted off=%u/%u on=%u/%u",
+                 static_cast<unsigned>(addrs[i]), off_ok, kMaxPorts, on_ok, kMaxPorts);
+        ESP_LOGW(TAG, "hub at addr %u: downstream port power restored",
+                 static_cast<unsigned>(addrs[i]));
+        close_device_safely(h, dev);
+        hubs++;
+    }
+    return (hubs > 0) ? ESP_OK : ESP_ERR_NOT_FOUND;
+}
+
+esp_err_t esp_rtl_sdr_refresh_device_list(esp_rtl_sdr_handle_t handle)
+{
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    HandleLock lk(handle);
+    if (!lk.ok()) {
+        return ESP_RTL_SDR_ERR_TIMEOUT;
+    }
+    if (handle->client == nullptr) {
+        set_error_unlocked(handle, ESP_RTL_SDR_ERR_NOT_READY);
+        return ESP_RTL_SDR_ERR_NOT_READY;
+    }
+    rebuild_candidate_list(handle);
+    ESP_LOGI(TAG, "device list count=%u", static_cast<unsigned>(handle->candidate_count));
+    set_error_unlocked(handle, ESP_OK);
+    return ESP_OK;
+}
+
+esp_err_t esp_rtl_sdr_rsp1_route(esp_rtl_sdr_handle_t h, bool legacy)
+{
+    if (!handle_ok(h)) return ESP_ERR_INVALID_ARG;
+    HandleLock lk(h);
+    if (!lk.ok() || h->profile != RtlProfileId::Rsp1 || h->state != ESP_RTL_SDR_STATE_IDLE)
+        return ESP_ERR_INVALID_STATE;
+    h->rsp_legacy = legacy;
+    return ESP_OK;
+}
+
+esp_err_t esp_rtl_sdr_rsp1_gain(esp_rtl_sdr_handle_t h, int tenths)
+{
+    if (!handle_ok(h) || tenths < -1 || tenths > 496) return ESP_ERR_INVALID_ARG;
+    HandleLock lk(h);
+    if (!lk.ok() || !h->streaming || h->profile != RtlProfileId::Rsp1) return ESP_ERR_INVALID_STATE;
+    return rsp1::gain(tenths, rsp_write(h));
+}
+
+esp_err_t esp_rtl_sdr_rsp1_info(esp_rtl_sdr_handle_t handle, esp_rtl_sdr_device_info_t *out)
+{
+    if (!out || !handle_ok(handle)) return ESP_ERR_INVALID_ARG;
+    HandleLock lk(handle, kQueryLockTicks);
+    if (!lk.ok()) return ESP_RTL_SDR_ERR_TIMEOUT;
+    if (!handle->rsp_addr) return ESP_ERR_NOT_FOUND;
+    // Unclaimed devices do not deliver DEV_GONE after the probe closes them.
+    uint8_t addresses[16];
+    int count = 0;
+    esp_err_t err = usb_host_device_addr_list_fill(sizeof(addresses), addresses, &count);
+    if (err != ESP_OK) return err;
+    for (int i = 0; i < count; ++i) {
+        if (addresses[i] == handle->rsp_addr) {
+            *out = handle->rsp_info;
+            return ESP_OK;
+        }
+    }
+    handle->rsp_addr = 0;
+    return ESP_ERR_NOT_FOUND;
+}
+
+esp_err_t esp_rtl_sdr_get_device_count(esp_rtl_sdr_handle_t handle, size_t *out_count)
+{
+    if (out_count == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    HandleLock lk(handle, kQueryLockTicks);
+    if (!lk.ok()) {
+        return ESP_RTL_SDR_ERR_TIMEOUT;
+    }
+    *out_count = handle->candidate_count;
+    return ESP_OK;
+}
+
+esp_err_t esp_rtl_sdr_get_device_at(esp_rtl_sdr_handle_t handle, size_t index,
+                                    esp_rtl_sdr_device_info_t *out_info)
+{
+    if (out_info == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    HandleLock lk(handle, kQueryLockTicks);
+    if (!lk.ok()) {
+        return ESP_RTL_SDR_ERR_TIMEOUT;
+    }
+    if (index >= handle->candidate_count || !handle->candidates[index].valid) {
+        return ESP_RTL_SDR_ERR_BAD_DEVICE;
+    }
+    *out_info = handle->candidates[index].info;
+    return ESP_OK;
+}
+
+esp_err_t esp_rtl_sdr_get_candidate_identity(esp_rtl_sdr_handle_t handle, size_t index,
+                                             esp_rtl_sdr_identity_t *out)
+{
+    if (out == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    HandleLock lk(handle, kQueryLockTicks);
+    if (!lk.ok()) {
+        return ESP_RTL_SDR_ERR_TIMEOUT;
+    }
+    if (index >= handle->candidate_count || !handle->candidates[index].valid) {
+        return ESP_RTL_SDR_ERR_BAD_DEVICE;
+    }
+    const DeviceCandidate &c = handle->candidates[index];
+    esp_rtl_sdr_identity_default(out);
+    out->logical_index = handle->logical_index;
+    out->usb_addr = c.addr;
+    out->parent_addr = c.parent_addr;
+    out->hub_port = c.hub_port;
+    out->enum_index = static_cast<uint8_t>(index);
+    out->vid = c.info.vid;
+    out->pid = c.info.pid;
+    std::snprintf(out->serial, sizeof(out->serial), "%s", c.info.serial);
+    std::snprintf(out->manufacturer, sizeof(out->manufacturer), "%s", c.info.manufacturer);
+    std::snprintf(out->product, sizeof(out->product), "%s", c.info.product);
+    esp_rtl_sdr_format_usb_path(c.parent_addr, c.hub_port, out->usb_path, sizeof(out->usb_path));
+    out->high_speed = c.info.high_speed;
+    out->present = c.info.present;
+    out->profile = rtl_profile_to_public(c.profile);
+    return ESP_OK;
+}
+
+esp_err_t esp_rtl_sdr_select_device(esp_rtl_sdr_handle_t handle, size_t index)
+{
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    esp_rtl_sdr_event_cb_t cb = nullptr;
+    void *ctx = nullptr;
+    bool fire = false;
+    esp_rtl_sdr_device_info_t info_snap{};
+    {
+        HandleLock lk(handle);
+        if (!lk.ok()) {
+            return ESP_RTL_SDR_ERR_TIMEOUT;
+        }
+        esp_err_t re = check_not_reentrant(handle);
+        if (re != ESP_OK) {
+            set_error_unlocked(handle, re);
+            return re;
+        }
+        if (handle->state == ESP_RTL_SDR_STATE_STREAMING ||
+            handle->state == ESP_RTL_SDR_STATE_STOPPING ||
+            handle->state == ESP_RTL_SDR_STATE_STARTING) {
+            set_error_unlocked(handle, ESP_RTL_SDR_ERR_BUSY);
+            return ESP_RTL_SDR_ERR_BUSY;
+        }
+        rebuild_candidate_list(handle);
+        if (index >= handle->candidate_count) {
+            set_error_unlocked(handle, ESP_RTL_SDR_ERR_BAD_DEVICE);
+            return ESP_RTL_SDR_ERR_BAD_DEVICE;
+        }
+        handle->preferred_device_index = index;
+        handle->preferred_serial[0] = '\0';
+
+        if (handle->dev != nullptr && handle->open_addr == handle->candidates[index].addr) {
+            set_error_unlocked(handle, ESP_OK);
+            return ESP_OK;
+        }
+        if (handle->dev != nullptr) {
+            close_opened_device(handle);
+            clear_profile_runtime_state(handle);
+            handle->info = {};
+            handle->info.present = false;
+        }
+        open_selected_candidate(handle, false); /* no callback under lock */
+        if (handle->dev == nullptr) {
+            set_error_unlocked(handle, ESP_RTL_SDR_ERR_NO_DEVICE);
+            return ESP_RTL_SDR_ERR_NO_DEVICE;
+        }
+        set_error_unlocked(handle, ESP_OK);
+        cb = handle->cfg.event_cb;
+        ctx = handle->cfg.event_ctx;
+        info_snap = handle->info;
+        fire = (cb != nullptr);
+    }
+    if (fire) {
+        emit_after_unlock(handle, ESP_RTL_SDR_EVT_ENUMERATED, &info_snap, cb, ctx);
+        emit_after_unlock(handle, ESP_RTL_SDR_EVT_READY, nullptr, cb, ctx);
+    }
+    return ESP_OK;
+}
+
+esp_err_t esp_rtl_sdr_select_device_serial(esp_rtl_sdr_handle_t handle, const char *serial)
+{
+    if (serial == nullptr || serial[0] == '\0') {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    esp_rtl_sdr_event_cb_t cb = nullptr;
+    void *ctx = nullptr;
+    bool fire = false;
+    esp_rtl_sdr_device_info_t info_snap{};
+    {
+        HandleLock lk(handle);
+        if (!lk.ok()) {
+            return ESP_RTL_SDR_ERR_TIMEOUT;
+        }
+        esp_err_t re = check_not_reentrant(handle);
+        if (re != ESP_OK) {
+            set_error_unlocked(handle, re);
+            return re;
+        }
+        if (handle->state == ESP_RTL_SDR_STATE_STREAMING ||
+            handle->state == ESP_RTL_SDR_STATE_STOPPING ||
+            handle->state == ESP_RTL_SDR_STATE_STARTING) {
+            set_error_unlocked(handle, ESP_RTL_SDR_ERR_BUSY);
+            return ESP_RTL_SDR_ERR_BUSY;
+        }
+        rebuild_candidate_list(handle);
+        size_t idx = SIZE_MAX;
+        for (size_t i = 0; i < handle->candidate_count; ++i) {
+            if (std::strcmp(handle->candidates[i].info.serial, serial) == 0) {
+                idx = i;
+                break;
+            }
+        }
+        if (idx == SIZE_MAX) {
+            set_error_unlocked(handle, ESP_RTL_SDR_ERR_BAD_DEVICE);
+            return ESP_RTL_SDR_ERR_BAD_DEVICE;
+        }
+        std::snprintf(handle->preferred_serial, sizeof(handle->preferred_serial), "%s", serial);
+        handle->preferred_device_index = idx;
+
+        if (handle->dev != nullptr && std::strcmp(handle->info.serial, serial) == 0) {
+            set_error_unlocked(handle, ESP_OK);
+            return ESP_OK;
+        }
+        if (handle->dev != nullptr) {
+            close_opened_device(handle);
+            clear_profile_runtime_state(handle);
+            handle->info = {};
+            handle->info.present = false;
+        }
+        open_selected_candidate(handle, false);
+        if (handle->dev == nullptr) {
+            set_error_unlocked(handle, ESP_RTL_SDR_ERR_NO_DEVICE);
+            return ESP_RTL_SDR_ERR_NO_DEVICE;
+        }
+        set_error_unlocked(handle, ESP_OK);
+        cb = handle->cfg.event_cb;
+        ctx = handle->cfg.event_ctx;
+        info_snap = handle->info;
+        fire = (cb != nullptr);
+    }
+    if (fire) {
+        emit_after_unlock(handle, ESP_RTL_SDR_EVT_ENUMERATED, &info_snap, cb, ctx);
+        emit_after_unlock(handle, ESP_RTL_SDR_EVT_READY, nullptr, cb, ctx);
+    }
+    return ESP_OK;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Beyond rates — need / health / passport (0.7)                              */
+/* -------------------------------------------------------------------------- */
+
+static constexpr uint32_t kAdsbHz = 1090000000u;
+static constexpr uint32_t kHfDefaultHz = 10000000u; /* WWV 10 MHz — native HF via upconverter */
+
+static void fill_health_info(const esp_rtl_sdr_handle *h, esp_rtl_sdr_health_info_t *out)
+{
+    std::memset(out, 0, sizeof(*out));
+    out->struct_size = sizeof(*out);
+    out->usb = ESP_RTL_SDR_HEALTH_UNKNOWN;
+    out->rf = ESP_RTL_SDR_HEALTH_UNKNOWN;
+    out->overall = ESP_RTL_SDR_HEALTH_UNKNOWN;
+    out->programmed_sps = h->sample_rate_sps != 0 ? h->sample_rate_sps : h->preferred_sample_rate_sps;
+    out->overruns = h->metrics.overruns;
+    out->consumer_drops = h->metrics.consumer_drops;
+    out->sample_min = h->metrics.sample_min;
+    out->sample_max = h->metrics.sample_max;
+    std::snprintf(out->advice, sizeof(out->advice), "ok");
+
+    if (h->state != ESP_RTL_SDR_STATE_STREAMING || h->stream_start_ms == 0) {
+        std::snprintf(out->advice, sizeof(out->advice), "not streaming");
+        return;
+    }
+
+    const uint32_t up = now_ms() - h->stream_start_ms;
+    if (up > 0) {
+        out->effective_sps =
+            static_cast<uint32_t>((h->metrics.bytes_total * 500ull) / up);
+    }
+    if (out->programmed_sps > 0 && out->effective_sps > 0) {
+        out->efficiency =
+            static_cast<float>(out->effective_sps) / static_cast<float>(out->programmed_sps);
+    }
+
+    out->usb = ESP_RTL_SDR_HEALTH_OK;
+    out->rf = ESP_RTL_SDR_HEALTH_OK;
+    out->overall = ESP_RTL_SDR_HEALTH_OK;
+
+    if (out->efficiency > 0.f && out->efficiency < 0.90f) {
+        out->usb = ESP_RTL_SDR_HEALTH_USB_STARVING;
+        out->overall = ESP_RTL_SDR_HEALTH_USB_STARVING;
+        std::snprintf(out->advice, sizeof(out->advice),
+                      "USB starving (%.0f%% eff) - lower rate or grow URBs",
+                      static_cast<double>(out->efficiency * 100.f));
+    } else if (h->metrics.consumer_drops > 0 &&
+               h->metrics.consumer_drops >= h->metrics.overruns) {
+        out->usb = ESP_RTL_SDR_HEALTH_APP_TOO_SLOW;
+        out->overall = ESP_RTL_SDR_HEALTH_APP_TOO_SLOW;
+        std::snprintf(out->advice, sizeof(out->advice),
+                      "app too slow (consumer_drops=%u)",
+                      static_cast<unsigned>(h->metrics.consumer_drops));
+    }
+
+    const int swing =
+        static_cast<int>(out->sample_max) - static_cast<int>(out->sample_min);
+    if (out->sample_max >= 250 && out->sample_min <= 8) {
+        out->rf = ESP_RTL_SDR_HEALTH_RF_CLIPPING;
+        if (out->overall == ESP_RTL_SDR_HEALTH_OK) {
+            out->overall = ESP_RTL_SDR_HEALTH_RF_CLIPPING;
+            std::snprintf(out->advice, sizeof(out->advice),
+                          "RF clipping - reduce gain when CAP_GAIN measured");
+        }
+    } else if (h->metrics.blocks_total > 4 && swing >= 0 && swing < 16) {
+        out->rf = ESP_RTL_SDR_HEALTH_RF_WEAK;
+        if (out->overall == ESP_RTL_SDR_HEALTH_OK) {
+            out->overall = ESP_RTL_SDR_HEALTH_RF_WEAK;
+            std::snprintf(out->advice, sizeof(out->advice),
+                          "RF weak swing - antenna, LO, or raise gain (when CAP_GAIN)");
+        }
+    }
+}
+
+esp_err_t esp_rtl_sdr_apply_need(esp_rtl_sdr_handle_t handle, esp_rtl_sdr_need_t need)
+{
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+
+    uint32_t freq = 0;
+    uint32_t rate = ESP_RTL_SDR_RATE_960K;
+    switch (need) {
+    case ESP_RTL_SDR_NEED_FM:
+        freq = 0;
+        rate = ESP_RTL_SDR_RATE_960K;
+        break;
+    case ESP_RTL_SDR_NEED_ADSB:
+        freq = kAdsbHz;
+        rate = ESP_RTL_SDR_RATE_2048K;
+        break;
+    case ESP_RTL_SDR_NEED_WX:
+        freq = ESP_RTL_SDR_PRESET_NOAA_HZ;
+        rate = ESP_RTL_SDR_RATE_960K;
+        break;
+    case ESP_RTL_SDR_NEED_HF:
+        freq = kHfDefaultHz;
+        rate = ESP_RTL_SDR_RATE_960K;
+        break;
+    case ESP_RTL_SDR_NEED_MAX_STABLE:
+        rate = ESP_RTL_SDR_RATE_2048K;
+        freq = 0;
+        break;
+    case ESP_RTL_SDR_NEED_LISTEN:
+        freq = 0;
+        rate = ESP_RTL_SDR_RATE_960K;
+        break;
+    default:
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    uint32_t exact = 0;
+    if (!esp_rtl_sdr_quantize_sample_rate(rate, &exact)) {
+        return ESP_RTL_SDR_ERR_BAD_RATE;
+    }
+
+    HandleLock lk(handle);
+    if (!lk.ok()) {
+        return ESP_RTL_SDR_ERR_TIMEOUT;
+    }
+    esp_err_t re = check_not_reentrant(handle);
+    if (re != ESP_OK) {
+        set_error_unlocked(handle, re);
+        return re;
+    }
+    if (handle->state == ESP_RTL_SDR_STATE_STREAMING ||
+        handle->state == ESP_RTL_SDR_STATE_STOPPING) {
+        set_error_unlocked(handle, ESP_RTL_SDR_ERR_BUSY);
+        return ESP_RTL_SDR_ERR_BUSY;
+    }
+
+    if (need == ESP_RTL_SDR_NEED_MAX_STABLE && handle->passport_valid &&
+        handle->passport.best_stable_sps != 0) {
+        exact = handle->passport.best_stable_sps;
+    }
+
+    if (freq != 0) {
+        uint32_t q = 0;
+        if (!esp_rtl_sdr_normalize_frequency(freq, &q)) {
+            set_error_unlocked(handle, ESP_RTL_SDR_ERR_BAD_FREQ);
+            return ESP_RTL_SDR_ERR_BAD_FREQ;
+        }
+        handle->preferred_frequency_hz = q;
+    }
+    handle->preferred_sample_rate_sps = exact;
+    handle->sample_rate_sps = exact;
+    handle->metrics.sample_rate_sps = exact;
+    handle->metrics.frequency_hz = handle->preferred_frequency_hz;
+
+    ESP_LOGI(TAG, "apply_need=%d freq=%u rate=%u hf=%d", static_cast<int>(need),
+             static_cast<unsigned>(handle->preferred_frequency_hz),
+             static_cast<unsigned>(exact),
+             esp_rtl_sdr_frequency_uses_hf_upconverter(handle->preferred_frequency_hz) ? 1 : 0);
+    set_error_unlocked(handle, ESP_OK);
+    return ESP_OK;
+}
+
+esp_err_t esp_rtl_sdr_get_health(esp_rtl_sdr_handle_t handle,
+                                 esp_rtl_sdr_health_info_t *out_health)
+{
+    if (out_health == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    HandleLock lk(handle, kQueryLockTicks);
+    if (!lk.ok()) {
+        return ESP_RTL_SDR_ERR_TIMEOUT;
+    }
+    fill_health_info(handle, out_health);
+    return ESP_OK;
+}
+
+esp_err_t esp_rtl_sdr_get_rate_passport(esp_rtl_sdr_handle_t handle,
+                                        esp_rtl_sdr_rate_passport_t *out_passport)
+{
+    if (out_passport == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    HandleLock lk(handle, kQueryLockTicks);
+    if (!lk.ok()) {
+        return ESP_RTL_SDR_ERR_TIMEOUT;
+    }
+    *out_passport = handle->passport;
+    out_passport->valid = handle->passport_valid;
+    out_passport->struct_size = sizeof(*out_passport);
+    return ESP_OK;
+}
+
+esp_err_t esp_rtl_sdr_probe_rates(esp_rtl_sdr_handle_t handle,
+                                  const esp_rtl_sdr_passport_opts_t *opts,
+                                  esp_rtl_sdr_rate_passport_t *out_passport)
+{
+    if (out_passport == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+
+    esp_rtl_sdr_passport_opts_t local_opts;
+    if (opts == nullptr) {
+        esp_rtl_sdr_passport_opts_default(&local_opts);
+    } else {
+        if (opts->struct_size != sizeof(esp_rtl_sdr_passport_opts_t)) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        local_opts = *opts;
+    }
+    if (local_opts.dwell_ms == 0) {
+        local_opts.dwell_ms = ESP_RTL_SDR_PASSPORT_DEFAULT_DWELL_MS;
+    }
+    if (local_opts.dwell_ms > ESP_RTL_SDR_MAX_TIMEOUT_MS) {
+        local_opts.dwell_ms = ESP_RTL_SDR_MAX_TIMEOUT_MS;
+    }
+    if (local_opts.min_efficiency_pct == 0) {
+        local_opts.min_efficiency_pct = 95;
+    }
+
+    {
+        HandleLock lk(handle);
+        if (!lk.ok()) {
+            return ESP_RTL_SDR_ERR_TIMEOUT;
+        }
+        esp_err_t re = check_not_reentrant(handle);
+        if (re != ESP_OK) {
+            set_error_unlocked(handle, re);
+            return re;
+        }
+        if (handle->state == ESP_RTL_SDR_STATE_STREAMING ||
+            handle->state == ESP_RTL_SDR_STATE_STOPPING) {
+            set_error_unlocked(handle, ESP_RTL_SDR_ERR_BUSY);
+            return ESP_RTL_SDR_ERR_BUSY;
+        }
+        if (handle->dev == nullptr || !handle->info.present) {
+            set_error_unlocked(handle, ESP_RTL_SDR_ERR_NO_DEVICE);
+            return ESP_RTL_SDR_ERR_NO_DEVICE;
+        }
+    }
+
+    uint32_t freq = local_opts.frequency_hz;
+    if (freq == 0) {
+        HandleLock lk(handle, kQueryLockTicks);
+        if (lk.ok()) {
+            freq = handle->preferred_frequency_hz != 0 ? handle->preferred_frequency_hz
+                                                       : ESP_RTL_SDR_PRESET_KZEL_HZ;
+        } else {
+            freq = ESP_RTL_SDR_PRESET_KZEL_HZ;
+        }
+    }
+    uint32_t qfreq = 0;
+    if (!esp_rtl_sdr_normalize_frequency(freq, &qfreq)) {
+        return ESP_RTL_SDR_ERR_BAD_FREQ;
+    }
+    freq = qfreq;
+
+    uint32_t candidates[ESP_RTL_SDR_PASSPORT_MAX_ENTRIES];
+    size_t n_cand = 0;
+    auto push_rate = [&](uint32_t r) {
+        uint32_t exact = 0;
+        if (!esp_rtl_sdr_quantize_sample_rate(r, &exact)) {
+            return;
+        }
+        for (size_t i = 0; i < n_cand; ++i) {
+            if (candidates[i] == exact) {
+                return;
+            }
+        }
+        if (n_cand < ESP_RTL_SDR_PASSPORT_MAX_ENTRIES) {
+            candidates[n_cand++] = exact;
+        }
+    };
+    {
+        size_t rec_n = 0;
+        (void)esp_rtl_sdr_get_supported_rates(nullptr, 0, &rec_n);
+        uint32_t rec[ESP_RTL_SDR_PASSPORT_MAX_ENTRIES];
+        size_t written = 0;
+        if (rec_n > ESP_RTL_SDR_PASSPORT_MAX_ENTRIES) {
+            rec_n = ESP_RTL_SDR_PASSPORT_MAX_ENTRIES;
+        }
+        (void)esp_rtl_sdr_get_supported_rates(rec, rec_n, &written);
+        for (size_t i = 0; i < written && i < rec_n; ++i) {
+            push_rate(rec[i]);
+        }
+    }
+    if (!local_opts.recommended_only) {
+        for (uint32_t r : kPassportExtraRates) {
+            push_rate(r);
+        }
+    }
+
+    std::memset(out_passport, 0, sizeof(*out_passport));
+    out_passport->struct_size = sizeof(*out_passport);
+    out_passport->probe_freq_hz = freq;
+    out_passport->dwell_ms = local_opts.dwell_ms;
+    out_passport->best_stable_sps = 0;
+    out_passport->max_tried_sps = 0;
+
+    esp_rtl_sdr_event_cb_t cb = nullptr;
+    void *ctx = nullptr;
+    {
+        HandleLock lk(handle, kQueryLockTicks);
+        if (lk.ok()) {
+            cb = handle->cfg.event_cb;
+            ctx = handle->cfg.event_ctx;
+        }
+    }
+
+    for (size_t i = 0; i < n_cand; ++i) {
+        esp_rtl_sdr_passport_entry_t entry{};
+        entry.requested_sps = candidates[i];
+        entry.exact_sps = candidates[i];
+        entry.start_err = ESP_OK;
+
+        esp_rtl_sdr_stream_config_t st;
+        esp_rtl_sdr_stream_config_default(&st);
+        st.preset = ESP_RTL_SDR_PRESET_CUSTOM_HZ;
+        st.frequency_hz = freq;
+        st.sample_rate_sps = candidates[i];
+
+        esp_err_t err = esp_rtl_sdr_start(handle, &st);
+        entry.start_err = err;
+        if (err != ESP_OK) {
+            entry.stable = false;
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(local_opts.dwell_ms));
+            esp_rtl_sdr_metrics_t m{};
+            if (esp_rtl_sdr_get_metrics(handle, &m) == ESP_OK) {
+                entry.effective_sps = m.effective_sps;
+                entry.overruns = m.overruns;
+                entry.consumer_drops = m.consumer_drops;
+                entry.sample_min = m.sample_min;
+                entry.sample_max = m.sample_max;
+            }
+            (void)esp_rtl_sdr_stop(handle, 2000);
+            if (entry.exact_sps > 0 && entry.effective_sps > 0) {
+                const uint32_t pct =
+                    static_cast<uint32_t>((100ull * entry.effective_sps) / entry.exact_sps);
+                entry.stable = pct >= local_opts.min_efficiency_pct;
+            }
+        }
+
+        if (entry.exact_sps > out_passport->max_tried_sps) {
+            out_passport->max_tried_sps = entry.exact_sps;
+        }
+        if (entry.stable && entry.exact_sps >= out_passport->best_stable_sps) {
+            out_passport->best_stable_sps = entry.exact_sps;
+        }
+        if (out_passport->entry_count < ESP_RTL_SDR_PASSPORT_MAX_ENTRIES) {
+            out_passport->entries[out_passport->entry_count++] = entry;
+        }
+
+        ESP_LOGI(TAG, "passport rate=%u eff=%u over=%u drops=%u stable=%d err=%s",
+                 static_cast<unsigned>(entry.exact_sps),
+                 static_cast<unsigned>(entry.effective_sps),
+                 static_cast<unsigned>(entry.overruns),
+                 static_cast<unsigned>(entry.consumer_drops), static_cast<int>(entry.stable),
+                 esp_rtl_sdr_err_to_name(entry.start_err));
+
+        if (cb) {
+            emit_after_unlock(handle, ESP_RTL_SDR_EVT_PASSPORT_PROGRESS, &entry, cb, ctx);
+        }
+    }
+
+    out_passport->valid = out_passport->entry_count > 0;
+    {
+        HandleLock lk(handle);
+        if (lk.ok()) {
+            handle->passport = *out_passport;
+            handle->passport_valid = out_passport->valid;
+            set_error_unlocked(handle, ESP_OK);
+        }
+    }
+    if (cb) {
+        emit_after_unlock(handle, ESP_RTL_SDR_EVT_PASSPORT_DONE, out_passport, cb, ctx);
+    }
+    ESP_LOGI(TAG, "passport done entries=%u best_stable=%u",
+             static_cast<unsigned>(out_passport->entry_count),
+             static_cast<unsigned>(out_passport->best_stable_sps));
+    return ESP_OK;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Phase 3 — profile gain / bias                                               */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * R820T2/R860 manual gain: write reg05 then reg07 directly (no V4
+ * board frontend/GPIO routing -- this tuner family's board has 1 RF input,
+ * not V4's 3-input triplexer, so run_band_frontend()'s GPIO/Cable-2 logic
+ * does not apply here). See private/gain_r820t2.hpp and
+ * docs/captures/NOTES.md for the evidence boundary.
+ */
+static esp_err_t apply_r820t2_gain_records(esp_rtl_sdr_handle *h, int tenth_db,
+                                           int *applied_tenth)
+{
+    const size_t idx = r820t2_nearest_gain_index(tenth_db);
+    const R820T2GainStep &st = kR820T2GainSteps[idx];
+
+    const uint8_t reg05 = h->profile == RtlProfileId::BlogV4L
+        ? measured_v4l_frontend_plan(frontend_rf_hz(h), h->bias_tee_want, st.reg05,
+                                     hf_direct_route(h, frontend_rf_hz(h))).reg05
+        : st.reg05;
+    esp_err_t err = ESP_FAIL;
+    for (int pass = 0; pass < 3; ++pass) {
+        err = run_record(h, measured_v4_ir_reg_write(0x05, reg05), false);
+        if (err == ESP_OK) {
+            err = run_record(h, measured_v4_ir_reg_write(0x07, st.reg07), false);
+        }
+        if (err == ESP_OK) {
+            err = run_record(h, measured_v4_ir_reg_write(0x0c, kMeasuredV4GainReg0c), false);
+        }
+        if (err == ESP_OK) {
+            break;
+        }
+        ESP_LOGW(TAG, "R820T2 gain EP0 pass %d failed: %s", pass, esp_rtl_sdr_err_to_name(err));
+        vTaskDelay(pdMS_TO_TICKS(30 + pass * 20));
+    }
+    if (err != ESP_OK) {
+        return err;
+    }
+    h->tuner_reg05_low_bits = st.reg05 & 0x1f;
+    h->tuner_reg07 = st.reg07;
+    if (h->profile == RtlProfileId::NooelecSmartV5) h->tuner_auto_applied = false;
+    if (applied_tenth != nullptr) {
+        *applied_tenth = st.tenth_db;
+    }
+    return ESP_OK;
+}
+
+/** Apply manual gain and the current route together (caller owns bulk pause). */
+static esp_err_t apply_gain_records(esp_rtl_sdr_handle *h, int tenth_db, int *applied_tenth)
+{
+    if (rtl_profile_uses_r820t2_i2c_remap(h->profile)) {
+        return apply_r820t2_gain_records(h, tenth_db, applied_tenth);
+    }
+
+    const size_t idx = measured_v4_nearest_gain_index(tenth_db);
+    const MeasuredV4GainStep &st = kMeasuredV4GainSteps[idx];
+    const uint32_t rf_hz = frontend_rf_hz(h);
+    const bool uhf = measured_v4_frontend_band(rf_hz) == MeasuredV4FrontendBand::UHF;
+    const uint8_t reg0c = uhf ? kMeasuredV4TunerAgcReg0c : kMeasuredV4GainReg0c;
+
+    esp_err_t err = ESP_FAIL;
+    for (int pass = 0; pass < 3; ++pass) {
+        err = run_band_frontend(h, rf_hz, st.reg05, st.reg07, reg0c);
+        if (err == ESP_OK) {
+            break;
+        }
+        ESP_LOGW(TAG, "gain EP0 pass %d failed: %s", pass, esp_rtl_sdr_err_to_name(err));
+        vTaskDelay(pdMS_TO_TICKS(30 + pass * 20));
+    }
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (applied_tenth != nullptr) {
+        *applied_tenth = st.tenth_db;
+    }
+    return ESP_OK;
+}
+
+/** Apply tuner AUTO and the current route together (caller owns bulk pause). */
+static esp_err_t apply_tuner_agc_auto_records(esp_rtl_sdr_handle *h)
+{
+    esp_err_t err = ESP_FAIL;
+    const uint32_t rf_hz = frontend_rf_hz(h);
+    for (int pass = 0; pass < 3; ++pass) {
+        if (h->profile == RtlProfileId::BlogV4) {
+            err = run_band_frontend(h, rf_hz, kMeasuredV4TunerAgcReg05,
+                                    kMeasuredV4TunerAgcReg07, kMeasuredV4TunerAgcReg0c);
+        } else {
+            uint8_t reg05 = h->profile == RtlProfileId::BlogV4L
+                ? measured_v4l_frontend_plan(rf_hz, h->bias_tee_want, 0x03,
+                                             hf_direct_route(h, rf_hz)).reg05
+                : 0x88;
+            uint8_t reg07 = h->profile == RtlProfileId::BlogV4L ? 0x75 : 0x78;
+            if (h->profile == RtlProfileId::NooelecSmartV5) {
+                reg05 = static_cast<uint8_t>(0x80 | h->tuner_reg05_low_bits);
+                reg07 = h->tuner_reg07;
+                r820t2_auto_gain_regs(reg05, reg07);
+            }
+            err = run_record(h, measured_v4_ir_reg_write(0x05, reg05), false);
+            if (err == ESP_OK) err = run_record(h, measured_v4_ir_reg_write(0x07, reg07), false);
+            if (err == ESP_OK) err = run_record(h, measured_v4_ir_reg_write(0x0c, 0x6b), false);
+            if (err == ESP_OK) {
+                h->tuner_reg05_low_bits = reg05 & 0x1f;
+                h->tuner_reg07 = reg07;
+            }
+        }
+        if (err == ESP_OK) {
+            return ESP_OK;
+        }
+        ESP_LOGW(TAG, "tuner AGC AUTO EP0 pass %d failed: %s", pass,
+                 esp_rtl_sdr_err_to_name(err));
+        vTaskDelay(pdMS_TO_TICKS(30 + pass * 20));
+    }
+    return err;
+}
+
+/** RTL2832 digital AGC demod 0x19 (caller owns bulk pause). */
+static esp_err_t apply_rtl_agc_records(esp_rtl_sdr_handle *h, bool enable)
+{
+    const RtlControlRecord rec = measured_v4_demod_reg_write(
+        kMeasuredV4RtlAgcReg, enable ? kMeasuredV4RtlAgcOn : kMeasuredV4RtlAgcOff);
+    esp_err_t err = ESP_FAIL;
+    for (int pass = 0; pass < 3; ++pass) {
+        err = run_record(h, rec, false);
+        if (err == ESP_OK && h->profile == RtlProfileId::NooelecSmartV5) {
+            /* Nooelec 2026-09-30 RTL AGC captures settle each demod write. */
+            err = run_record(h, kBlogV3TunerRepeaterOn[1], false);
+        }
+        if (err == ESP_OK) {
+            return ESP_OK;
+        }
+        ESP_LOGW(TAG, "RTL AGC EP0 pass %d failed: %s", pass, esp_rtl_sdr_err_to_name(err));
+        vTaskDelay(pdMS_TO_TICKS(20 + pass * 15));
+    }
+    return err;
+}
+
+/** Apply Bias-T and the current route together (caller owns bulk pause). */
+static esp_err_t apply_bias_records(esp_rtl_sdr_handle *h, bool enable)
+{
+    if (h->profile != RtlProfileId::BlogV4) {
+        const esp_err_t err = run_bias_gpio_records(h, enable);
+        if (err == ESP_OK) h->bias_tee_want = enable;
+        return err;
+    }
+    esp_err_t err = ESP_OK;
+    const uint32_t rf_hz = frontend_rf_hz(h);
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool uhf = measured_v4_frontend_band(rf_hz) == MeasuredV4FrontendBand::UHF;
+        const uint8_t reg0c = (h->tuner_auto_applied || uhf) ? kMeasuredV4TunerAgcReg0c
+                                                            : kMeasuredV4GainReg0c;
+        h->bias_tee_want = enable;
+        err = run_band_frontend(h, rf_hz, h->tuner_reg05_low_bits,
+                                h->tuner_reg07, reg0c, true);
+        if (err == ESP_OK) {
+            /* SYS GPIO path needs a beat before IR gain or bulk resume. */
+            vTaskDelay(pdMS_TO_TICKS(40));
+            return ESP_OK;
+        }
+        ESP_LOGW(TAG, "bias EP0 pass %d failed: %s", pass, esp_rtl_sdr_err_to_name(err));
+        vTaskDelay(pdMS_TO_TICKS(40));
+    }
+    return err;
+}
+
+/**
+ * Drain bulk once, apply pending bias / tuner mode / gain / RTL AGC, resume.
+ * Must not run on USB client task. Coalesces stacked pending values.
+ */
+static esp_err_t apply_pending_sideband_ep0(esp_rtl_sdr_handle *h)
+{
+    if (h == nullptr || !h->streaming) {
+        return ESP_RTL_SDR_ERR_NOT_STREAMING;
+    }
+    if (h->ep0_sideband_busy || h->retune_busy) {
+        return ESP_OK;
+    }
+    if (!h->pending_gain && !h->pending_bias && !h->pending_gain_mode &&
+        !h->pending_rtl_agc && !h->pending_bandwidth) {
+        return ESP_OK;
+    }
+    if (h->ep0_sideband_busy.exchange(true)) return ESP_OK;
+
+    const bool do_bias = h->pending_bias;
+    const bool bias_en = h->pending_bias_enable;
+    const bool do_mode = h->pending_gain_mode;
+    const esp_rtl_sdr_gain_mode_t mode_val = h->pending_gain_mode_val;
+    const bool do_gain = h->pending_gain;
+    const int gain_t = h->pending_gain_tenth;
+    const bool do_rtl = h->pending_rtl_agc;
+    const bool rtl_en = h->pending_rtl_agc_enable;
+    const bool do_bandwidth = h->pending_bandwidth;
+    const uint32_t width_hz = h->bandwidth_requested_hz;
+    h->pending_bias = false;
+    h->pending_gain = false;
+    h->pending_gain_mode = false;
+    h->pending_rtl_agc = false;
+    h->pending_bandwidth = false;
+
+    if (!bulk_pause_and_drain(h)) {
+        h->pending_bias |= do_bias;
+        h->pending_gain |= do_gain;
+        h->pending_gain_mode |= do_mode;
+        h->pending_rtl_agc |= do_rtl;
+        h->pending_bandwidth |= do_bandwidth;
+        h->ep0_sideband_busy = false;
+        return ESP_RTL_SDR_ERR_TIMEOUT;
+    }
+
+    esp_err_t err = ESP_OK;
+    if (do_bias) {
+        err = apply_bias_records(h, bias_en);
+        if (err == ESP_OK) {
+            h->bias_tee_want = bias_en;
+            ESP_LOGI(TAG, "bias-T %s [profile GPIO, async]", bias_en ? "ON" : "OFF");
+        } else {
+            ESP_LOGW(TAG, "bias-T EP0 failed: %s", esp_rtl_sdr_err_to_name(err));
+            rtl_profile_clear_bias_request(h->bias_tee_want);
+            (void)run_bias_gpio_records(h, false);
+        }
+    }
+
+    /* Manual ladder (set_tuner_gain) wins over a stale AUTO queue. */
+    const bool apply_auto = do_mode && mode_val == ESP_RTL_SDR_GAIN_MODE_AUTO && !do_gain;
+    const bool apply_manual =
+        do_gain || (do_mode && mode_val == ESP_RTL_SDR_GAIN_MODE_MANUAL);
+
+    if (apply_auto) {
+        const esp_err_t aerr = apply_tuner_agc_auto_records(h);
+        if (aerr == ESP_OK) {
+            h->gain_mode = ESP_RTL_SDR_GAIN_MODE_AUTO;
+            h->tuner_auto_applied = true;
+            ESP_LOGI(TAG, "tuner AGC AUTO [profile, async]");
+        } else {
+            ESP_LOGW(TAG, "tuner AGC AUTO EP0 failed: %s", esp_rtl_sdr_err_to_name(aerr));
+            if (err == ESP_OK) {
+                err = aerr;
+            }
+        }
+    } else if (apply_manual) {
+        int applied = 0;
+        const int tenth = do_gain ? gain_t : h->gain_tenth_db;
+        const esp_err_t gerr = apply_gain_records(h, tenth, &applied);
+        if (gerr == ESP_OK) {
+            h->gain_tenth_db = applied;
+            h->gain_mode = ESP_RTL_SDR_GAIN_MODE_MANUAL;
+            h->tuner_auto_applied = false;
+            ESP_LOGI(TAG, "tuner gain applied %d (0.1 dB) [async]", applied);
+        } else {
+            ESP_LOGW(TAG, "tuner gain EP0 failed req=%d: %s", tenth,
+                     esp_rtl_sdr_err_to_name(gerr));
+            if (err == ESP_OK) {
+                err = gerr;
+            }
+        }
+    }
+
+    if (do_rtl) {
+        const esp_err_t rerr = apply_rtl_agc_records(h, rtl_en);
+        if (rerr == ESP_OK) {
+            h->rtl_agc_want = rtl_en;
+            ESP_LOGI(TAG, "RTL AGC %s [measured demod 0x19, async]", rtl_en ? "ON" : "OFF");
+        } else {
+            ESP_LOGW(TAG, "RTL AGC EP0 failed: %s", esp_rtl_sdr_err_to_name(rerr));
+            if (err == ESP_OK) {
+                err = rerr;
+            }
+        }
+    }
+
+    if (do_bandwidth && h->state != ESP_RTL_SDR_STATE_FAULT) {
+        const esp_err_t berr = apply_bandwidth_transaction(h, h->frequency_hz, width_hz);
+        if (berr != ESP_OK && err == ESP_OK) err = berr;
+    }
+
+    if (h->state != ESP_RTL_SDR_STATE_FAULT) bulk_resume(h);
+    h->ep0_sideband_busy = false;
+
+    /* If newer requests arrived while busy, leave them for next delivery pass. */
+    return err;
+}
+
+static esp_err_t apply_profile_gain(esp_rtl_sdr_handle *h, int tenth_db, int *applied_tenth)
+{
+    /* Streaming: queue for delivery task (non-blocking for HTTP/UI). */
+    if (h->streaming) {
+        h->pending_gain_tenth = tenth_db;
+        h->pending_gain = true;
+        if (applied_tenth != nullptr) {
+            *applied_tenth = rtl_profile_uses_r820t2_i2c_remap(h->profile)
+                                 ? kR820T2GainSteps[r820t2_nearest_gain_index(tenth_db)].tenth_db
+                                 : kMeasuredV4GainSteps[measured_v4_nearest_gain_index(tenth_db)]
+                                       .tenth_db;
+        }
+        return ESP_OK;
+    }
+    return apply_gain_records(h, tenth_db, applied_tenth);
+}
+
+static esp_err_t apply_profile_bias(esp_rtl_sdr_handle *h, bool enable)
+{
+    if (h->streaming) {
+        h->pending_bias_enable = enable;
+        h->pending_bias = true;
+        h->bias_tee_want = enable; /* preference immediately; EP0 async */
+        return ESP_OK;
+    }
+    return apply_bias_records(h, enable);
+}
+
+static esp_err_t apply_profile_gain_mode(esp_rtl_sdr_handle *h,
+                                         esp_rtl_sdr_gain_mode_t mode)
+{
+    if (h->streaming) {
+        h->pending_gain_mode_val = mode;
+        h->pending_gain_mode = true;
+        if (mode == ESP_RTL_SDR_GAIN_MODE_AUTO) {
+            h->pending_gain = false; /* AUTO replaces a queued ladder write */
+        }
+        return ESP_OK;
+    }
+    if (mode == ESP_RTL_SDR_GAIN_MODE_AUTO) {
+        const esp_err_t aerr = apply_tuner_agc_auto_records(h);
+        if (aerr == ESP_OK) {
+            h->tuner_auto_applied = true;
+        }
+        return aerr;
+    }
+    int applied = 0;
+    const esp_err_t err = apply_gain_records(h, h->gain_tenth_db, &applied);
+    if (err == ESP_OK) {
+        h->gain_tenth_db = applied;
+        h->tuner_auto_applied = false;
+    }
+    return err;
+}
+
+esp_err_t esp_rtl_sdr_set_tuner_gain_mode(esp_rtl_sdr_handle_t handle,
+                                          esp_rtl_sdr_gain_mode_t mode)
+{
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    if (mode != ESP_RTL_SDR_GAIN_MODE_AUTO && mode != ESP_RTL_SDR_GAIN_MODE_MANUAL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    const uint32_t required = mode == ESP_RTL_SDR_GAIN_MODE_AUTO
+                                  ? ESP_RTL_SDR_CAP_GAIN_AUTO
+                                  : ESP_RTL_SDR_CAP_GAIN;
+    if ((handle->device_caps & required) == 0) {
+        return ESP_RTL_SDR_ERR_UNSUPPORTED;
+    }
+    if (check_not_reentrant(handle) != ESP_OK) {
+        return ESP_RTL_SDR_ERR_REENTRANT;
+    }
+
+    {
+        HandleLock lk(handle);
+        if (!lk.ok()) {
+            return ESP_RTL_SDR_ERR_TIMEOUT;
+        }
+        if (!handle->iface_claimed || handle->dev == nullptr) {
+            set_error_unlocked(handle, ESP_RTL_SDR_ERR_NOT_CLAIMED);
+            return ESP_RTL_SDR_ERR_NOT_CLAIMED;
+        }
+        const uint32_t rf_hz = handle->pending_retune_hz != 0
+                                   ? handle->pending_retune_hz
+                                   : handle->frequency_hz;
+        if (rtl_profile_uses_v3_direct_sampling(handle->profile, rf_hz)) {
+            set_error_unlocked(handle, ESP_RTL_SDR_ERR_UNSUPPORTED);
+            return ESP_RTL_SDR_ERR_UNSUPPORTED;
+        }
+        /* Default get() is AUTO before any EP0. First AUTO after claim must write. */
+        const bool already =
+            (mode == ESP_RTL_SDR_GAIN_MODE_AUTO) ? handle->tuner_auto_applied
+                                                 : (handle->gain_mode == ESP_RTL_SDR_GAIN_MODE_MANUAL);
+        if (already && !handle->pending_gain_mode) {
+            set_error_unlocked(handle, ESP_OK);
+            return ESP_OK;
+        }
+    }
+
+    const esp_err_t err = apply_profile_gain_mode(handle, mode);
+
+    HandleLock lk(handle);
+    if (!lk.ok()) {
+        return (err == ESP_OK) ? ESP_RTL_SDR_ERR_TIMEOUT : err;
+    }
+    if (err == ESP_OK) {
+        handle->gain_mode = mode;
+        set_error_unlocked(handle, ESP_OK);
+        ESP_LOGI(TAG, "tuner gain mode %s",
+                 mode == ESP_RTL_SDR_GAIN_MODE_AUTO ? "AUTO" : "MANUAL");
+    } else {
+        set_error_unlocked(handle, err);
+    }
+    return err;
+}
+
+esp_err_t esp_rtl_sdr_get_tuner_gain_mode(esp_rtl_sdr_handle_t handle,
+                                          esp_rtl_sdr_gain_mode_t *out_mode)
+{
+    if (out_mode == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    HandleLock lk(handle, kQueryLockTicks);
+    if (!lk.ok()) {
+        return ESP_RTL_SDR_ERR_TIMEOUT;
+    }
+    *out_mode = handle->gain_mode;
+    return ESP_OK;
+}
+
+esp_err_t esp_rtl_sdr_set_tuner_gain(esp_rtl_sdr_handle_t handle, int gain_tenth_db)
+{
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    if ((handle->device_caps & ESP_RTL_SDR_CAP_GAIN) == 0) {
+        return ESP_RTL_SDR_ERR_UNSUPPORTED;
+    }
+    if (check_not_reentrant(handle) != ESP_OK) {
+        return ESP_RTL_SDR_ERR_REENTRANT;
+    }
+
+    {
+        HandleLock lk(handle);
+        if (!lk.ok()) {
+            return ESP_RTL_SDR_ERR_TIMEOUT;
+        }
+        if (!handle->iface_claimed || handle->dev == nullptr) {
+            set_error_unlocked(handle, ESP_RTL_SDR_ERR_NOT_CLAIMED);
+            return ESP_RTL_SDR_ERR_NOT_CLAIMED;
+        }
+        const uint32_t rf_hz = handle->pending_retune_hz != 0
+                                   ? handle->pending_retune_hz
+                                   : handle->frequency_hz;
+        if (rtl_profile_uses_v3_direct_sampling(handle->profile, rf_hz)) {
+            set_error_unlocked(handle, ESP_RTL_SDR_ERR_UNSUPPORTED);
+            return ESP_RTL_SDR_ERR_UNSUPPORTED;
+        }
+        handle->gain_mode = ESP_RTL_SDR_GAIN_MODE_MANUAL;
+        handle->pending_gain_mode = false; /* cancel queued AUTO */
+        handle->tuner_auto_applied = false;
+    }
+
+    int applied = 0;
+    const esp_err_t err = apply_profile_gain(handle, gain_tenth_db, &applied);
+
+    HandleLock lk(handle);
+    if (!lk.ok()) {
+        return (err == ESP_OK) ? ESP_RTL_SDR_ERR_TIMEOUT : err;
+    }
+    if (err == ESP_OK) {
+        handle->gain_tenth_db = applied;
+        set_error_unlocked(handle, ESP_OK);
+        ESP_LOGI(TAG, "tuner gain applied %d (0.1 dB) [profile table]", applied);
+    } else {
+        set_error_unlocked(handle, err);
+    }
+    return err;
+}
+
+esp_err_t esp_rtl_sdr_get_tuner_gain(esp_rtl_sdr_handle_t handle, int *out_gain_tenth_db)
+{
+    if (out_gain_tenth_db == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    HandleLock lk(handle, kQueryLockTicks);
+    if (!lk.ok()) {
+        return ESP_RTL_SDR_ERR_TIMEOUT;
+    }
+    *out_gain_tenth_db = handle->gain_tenth_db;
+    return ESP_OK;
+}
+
+esp_err_t esp_rtl_sdr_get_tuner_gains(esp_rtl_sdr_handle_t handle, int *out_gains_tenth_db,
+                                      size_t max_count, size_t *out_count)
+{
+    if (out_count == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    if ((handle->device_caps & ESP_RTL_SDR_CAP_GAIN) == 0) {
+        *out_count = 0;
+        return ESP_RTL_SDR_ERR_UNSUPPORTED;
+    }
+    const bool r820 = rtl_profile_uses_r820t2_i2c_remap(handle->profile);
+    const size_t count = r820 ? kR820T2GainStepCount : kMeasuredV4GainStepCount;
+    *out_count = count;
+    if (out_gains_tenth_db == nullptr || max_count == 0) {
+        return ESP_OK; /* size query */
+    }
+    const size_t n = (max_count < count) ? max_count : count;
+    for (size_t i = 0; i < n; ++i) {
+        out_gains_tenth_db[i] = r820 ? kR820T2GainSteps[i].tenth_db
+                                       : kMeasuredV4GainSteps[i].tenth_db;
+    }
+    *out_count = n;
+    return ESP_OK;
+}
+
+esp_err_t esp_rtl_sdr_get_tuner_bandwidths(esp_rtl_sdr_handle_t handle,
+                                            uint32_t *out_hz, size_t max_count,
+                                            size_t *out_count)
+{
+    if (out_count == nullptr) return ESP_ERR_INVALID_ARG;
+    if (!handle_ok(handle)) return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    HandleLock lk(handle, kQueryLockTicks);
+    if (!lk.ok()) return ESP_RTL_SDR_ERR_TIMEOUT;
+    const uint32_t rf_hz = handle->pending_retune_hz != 0
+        ? handle->pending_retune_hz : handle->frequency_hz;
+    const size_t count = measured_tuner_bandwidth_count(handle->profile, rf_hz,
+                                                        hf_direct_route(handle, rf_hz));
+    if ((handle->device_caps & ESP_RTL_SDR_CAP_TUNER_BANDWIDTH) == 0 ||
+        handle->sample_rate_sps != ESP_RTL_SDR_RATE_2400K || count == 0) {
+        *out_count = 0;
+        return ESP_RTL_SDR_ERR_UNSUPPORTED;
+    }
+    *out_count = count;
+    if (out_hz == nullptr || max_count == 0) return ESP_OK;
+    /* Same route-class rule as the count above and the plan lookup. This used to be a separate
+     * copy that ignored the direct route and read past the 4-entry HF list. */
+    const MeasuredBandwidthList list = measured_tuner_bandwidth_list(
+        handle->profile, rf_hz, hf_direct_route(handle, rf_hz));
+    const uint32_t *values = list.values;
+    const size_t n = max_count < count ? max_count : count;
+    for (size_t i = 0; i < n; ++i) out_hz[i] = values[i];
+    *out_count = n;
+    return ESP_OK;
+}
+
+esp_err_t esp_rtl_sdr_set_tuner_bandwidth(esp_rtl_sdr_handle_t handle, uint32_t hz)
+{
+    if (!handle_ok(handle)) return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    HandleLock lk(handle);
+    if (!lk.ok()) return ESP_RTL_SDR_ERR_TIMEOUT;
+    if (!handle->streaming || !handle->iface_claimed) {
+        return ESP_RTL_SDR_ERR_NOT_STREAMING;
+    }
+    const uint32_t rf_hz = handle->pending_retune_hz != 0
+        ? handle->pending_retune_hz : handle->frequency_hz;
+    MeasuredTunerBandwidthPlan plan{};
+    if ((handle->device_caps & ESP_RTL_SDR_CAP_TUNER_BANDWIDTH) == 0 ||
+        handle->sample_rate_sps != ESP_RTL_SDR_RATE_2400K ||
+        !measured_tuner_bandwidth_plan(handle->profile, rf_hz, hz, &plan,
+                                       hf_direct_route(handle, rf_hz))) {
+        set_error_unlocked(handle, ESP_RTL_SDR_ERR_UNSUPPORTED);
+        return ESP_RTL_SDR_ERR_UNSUPPORTED;
+    }
+    handle->bandwidth_requested_hz = hz;
+    handle->pending_bandwidth = true;
+    set_error_unlocked(handle, ESP_OK); /* accepted, not yet applied */
+    return ESP_OK;
+}
+
+esp_err_t esp_rtl_sdr_get_tuner_bandwidth_state(esp_rtl_sdr_handle_t handle,
+                                                 uint32_t *requested_hz,
+                                                 uint32_t *applied_hz)
+{
+    if (requested_hz == nullptr || applied_hz == nullptr) return ESP_ERR_INVALID_ARG;
+    if (!handle_ok(handle)) return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    HandleLock lk(handle, kQueryLockTicks);
+    if (!lk.ok()) return ESP_RTL_SDR_ERR_TIMEOUT;
+    if ((handle->device_caps & ESP_RTL_SDR_CAP_TUNER_BANDWIDTH) == 0 ||
+        !handle->bandwidth_applied_valid) return ESP_RTL_SDR_ERR_UNSUPPORTED;
+    *requested_hz = handle->bandwidth_requested_hz;
+    *applied_hz = handle->bandwidth_applied.requested_hz;
+    return ESP_OK;
+}
+
+esp_err_t esp_rtl_sdr_set_hf_direct_min_hz(esp_rtl_sdr_handle_t handle, uint32_t min_hz)
+{
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    if (min_hz != 0 && !profile_has_hf_direct_route(handle->profile)) {
+        return ESP_RTL_SDR_ERR_UNSUPPORTED;
+    }
+    HandleLock lk(handle);
+    if (!lk.ok()) {
+        return ESP_RTL_SDR_ERR_TIMEOUT;
+    }
+    const uint32_t floor_hz = kR820T2NativeMinHz;
+    handle->hf_direct_min_hz =
+        min_hz == 0 ? 0 : (min_hz < floor_hz ? floor_hz : min_hz);
+    ESP_LOGI(TAG, "HF direct route min=%u Hz (0 = upconverter)",
+             static_cast<unsigned>(handle->hf_direct_min_hz));
+    return ESP_OK;
+}
+
+esp_err_t esp_rtl_sdr_get_hf_direct_min_hz(esp_rtl_sdr_handle_t handle, uint32_t *out_min_hz)
+{
+    if (out_min_hz == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    HandleLock lk(handle, kQueryLockTicks);
+    if (!lk.ok()) {
+        return ESP_RTL_SDR_ERR_TIMEOUT;
+    }
+    *out_min_hz = handle->hf_direct_min_hz;
+    return ESP_OK;
+}
+
+esp_err_t esp_rtl_sdr_set_bias_tee(esp_rtl_sdr_handle_t handle, bool enable)
+{
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    if ((handle->device_caps & ESP_RTL_SDR_CAP_BIAS_TEE) == 0) {
+        return ESP_RTL_SDR_ERR_UNSUPPORTED;
+    }
+    if (check_not_reentrant(handle) != ESP_OK) {
+        return ESP_RTL_SDR_ERR_REENTRANT;
+    }
+
+    {
+        HandleLock lk(handle);
+        if (!lk.ok()) {
+            return ESP_RTL_SDR_ERR_TIMEOUT;
+        }
+        if (!handle->iface_claimed || handle->dev == nullptr) {
+            set_error_unlocked(handle, ESP_RTL_SDR_ERR_NOT_CLAIMED);
+            return ESP_RTL_SDR_ERR_NOT_CLAIMED;
+        }
+        handle->bias_tee_want = enable;
+    }
+
+    if (enable && handle->profile == RtlProfileId::BlogV3) {
+        ESP_LOGW(TAG, "BlogV3 identity may be a generic R820T2 stick: verify antenna/load safety before enabling bias-T");
+    }
+    const esp_err_t err = apply_profile_bias(handle, enable);
+    if (err != ESP_OK) {
+        (void)run_bias_gpio_records(handle, false);
+    }
+
+    HandleLock lk(handle);
+    if (!lk.ok()) {
+        return (err == ESP_OK) ? ESP_RTL_SDR_ERR_TIMEOUT : err;
+    }
+    if (err == ESP_OK) {
+        set_error_unlocked(handle, ESP_OK);
+        ESP_LOGI(TAG, "bias-T %s [profile GPIO sequence]", enable ? "ON" : "OFF");
+    } else {
+        rtl_profile_clear_bias_request(handle->bias_tee_want);
+        set_error_unlocked(handle, err);
+    }
+    return err;
+}
+
+esp_err_t esp_rtl_sdr_set_rtl_agc(esp_rtl_sdr_handle_t handle, bool enable)
+{
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    if ((handle->device_caps & ESP_RTL_SDR_CAP_RTL_AGC) == 0) {
+        return ESP_RTL_SDR_ERR_UNSUPPORTED;
+    }
+    if (check_not_reentrant(handle) != ESP_OK) {
+        return ESP_RTL_SDR_ERR_REENTRANT;
+    }
+
+    {
+        HandleLock lk(handle);
+        if (!lk.ok()) {
+            return ESP_RTL_SDR_ERR_TIMEOUT;
+        }
+        if (!handle->iface_claimed || handle->dev == nullptr) {
+            set_error_unlocked(handle, ESP_RTL_SDR_ERR_NOT_CLAIMED);
+            return ESP_RTL_SDR_ERR_NOT_CLAIMED;
+        }
+        if (handle->streaming) {
+            handle->pending_rtl_agc_enable = enable;
+            handle->pending_rtl_agc = true;
+            handle->rtl_agc_want = enable;
+            set_error_unlocked(handle, ESP_OK);
+            return ESP_OK;
+        }
+    }
+
+    const esp_err_t err = apply_rtl_agc_records(handle, enable);
+
+    HandleLock lk(handle);
+    if (!lk.ok()) {
+        return (err == ESP_OK) ? ESP_RTL_SDR_ERR_TIMEOUT : err;
+    }
+    if (err == ESP_OK) {
+        handle->rtl_agc_want = enable;
+        set_error_unlocked(handle, ESP_OK);
+        ESP_LOGI(TAG, "RTL AGC %s [measured demod 0x19]", enable ? "ON" : "OFF");
+    } else {
+        set_error_unlocked(handle, err);
+    }
+    return err;
+}
+
+esp_err_t esp_rtl_sdr_get_rtl_agc(esp_rtl_sdr_handle_t handle, bool *out_enable)
+{
+    if (out_enable == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    HandleLock lk(handle, kQueryLockTicks);
+    if (!lk.ok()) {
+        return ESP_RTL_SDR_ERR_TIMEOUT;
+    }
+    *out_enable = handle->rtl_agc_want;
+    return ESP_OK;
+}
+
+esp_err_t esp_rtl_sdr_get_bias_tee(esp_rtl_sdr_handle_t handle, bool *out_enable)
+{
+    if (out_enable == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!handle_ok(handle)) {
+        return ESP_RTL_SDR_ERR_STALE_HANDLE;
+    }
+    HandleLock lk(handle, kQueryLockTicks);
+    if (!lk.ok()) {
+        return ESP_RTL_SDR_ERR_TIMEOUT;
+    }
+    *out_enable = handle->bias_tee_want;
+    return ESP_OK;
+}

@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>KSDR · WebSDR</title>
+<style>
+:root{color-scheme:dark;--bg:#0b1018;--panel:#141d2a;--ink:#e6edf5;--muted:#a2b1c3;--accent:#00c8ff;--orange:#ff7518}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px system-ui,sans-serif}
+main{max-width:1000px;margin:auto;padding:clamp(18px,4vw,44px)}header{display:flex;align-items:center;gap:16px;margin-bottom:32px}
+.mark{height:46px;width:46px;display:grid;place-items:center;border:2px solid var(--accent);border-radius:14px;color:var(--orange);font:bold 30px monospace}.title{font-size:1.6rem;font-weight:750;letter-spacing:.08em}small{display:block;color:var(--muted);margin-top:4px}
+section{background:var(--panel);padding:clamp(16px,3vw,28px);border:1px solid #25384c;border-radius:16px;margin-bottom:16px}h1{margin:0 0 14px;font-size:1.45rem}
+form{max-width:390px}label{display:block;color:var(--muted);margin:12px 0 5px}input,select,button{font:inherit;padding:11px 14px;border-radius:8px;border:1px solid #3b566f}input,select{width:100%;background:var(--bg);color:var(--ink)}button{background:var(--accent);color:#071620;font-weight:750;cursor:pointer;margin-top:16px}
+p{color:var(--muted);line-height:1.5}.frequency{font:700 clamp(28px,7vw,58px) system-ui;letter-spacing:-.05em}
+.headrow{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
+#tune{display:flex;gap:8px;align-items:end;max-width:500px;margin:12px 0}#tune label{flex:1;margin:0}#tune button{margin:0}#tune-status{min-height:1.4em;margin:6px 0;font-size:.88rem}
+canvas{display:block;width:100%;height:auto;border-radius:8px;background:#0d1623;margin-top:8px}
+#state{font-size:.9rem;color:#00e5a0}#message{min-height:1.4em;color:#ffb020}footer{font-size:.9rem;color:var(--muted)}.orange{color:var(--orange)}
+</style>
+<main>
+<header><span class="mark" aria-hidden="true">∿</span><div><div class="title">KSDR</div><small>KSDIY Software Defined Radio</small></div></header>
+<section id="sign"><h1>Sign in to WebSDR</h1>
+<form id="login"><label for="user">Username</label><input id="user" value="admin" autocomplete="username" maxlength="20" required>
+<label for="pw">Password</label><input id="pw" type="password" autocomplete="current-password" maxlength="64" required><button>Sign in</button></form></section>
+<section id="setup" hidden><h1>Change your initial password</h1><p>Choose a password with at least 10 characters. Sign in again after saving it.</p>
+<form id="change"><label for="next">New password</label><input id="next" type="password" minlength="10" maxlength="64" autocomplete="new-password" required><button>Save password</button></form></section>
+<section id="radio" hidden><div class="headrow"><div><div class="frequency" id="frequency">—</div><small id="state">Waiting for receiver</small></div><button id="audio">Start audio</button></div>
+<form id="tune"><label for="mhz">Frequency (MHz)<input id="mhz" inputmode="decimal" maxlength="11" required disabled></label><button id="tune-submit" disabled>Tune</button></form>
+<p id="tune-status" role="status">Enable web tuning on the touchscreen to tune from here.</p>
+<form id="receive-settings">
+<label>Mode<select id="web-mode"></select></label>
+<label>Bandwidth (Hz)<input id="web-bw" type="number" min="250" max="200000" required></label>
+<button id="web-apply" disabled>Apply</button>
+</form>
+<p id="decoder-status" role="status"></p>
+<canvas id="fft" width="768" height="170" aria-label="Spectrum"></canvas>
+<canvas id="fall" width="768" height="130" aria-label="Waterfall"></canvas>
+<p id="span">Spectrum span</p></section>
+<p id="message" role="status"></p>
+<footer>KSDR · <span class="orange">9W2RAR</span> · BSVV Team</footer>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+let tuningAllowed=false, tunePending=false;
+let token='', timer, sound, clock=0, sample=0, stream=0, audioOn=false, lastFrame=-1;
+const modes=['WFM','NFM','AM','USB','LSB','CW','DSB'];
+const decoders=['Off','APRS','DMR','NXDN 4800','NXDN 9600','YSF','D-STAR','P25 Phase 1'];
+modes.forEach((mode,index)=>$('web-mode').add(new Option(mode,index)));
+let socket, controlsAt=0;
+const requests=new Map();
+function openStream(key){
+    try{
+        const url=new URL('/stream',location.href);
+        url.protocol=location.protocol==='https:'?'wss:':'ws:';
+        const connected=new WebSocket(url,['ksdr-v1',key]);
+        connected.binaryType='arraybuffer';
+        socket=connected;
+        connected.onmessage=event=>{
+            const packet=new Uint8Array(event.data), request=requests.get(packet[0]);
+            if(request&&request.socket===connected)request.finish(new Response(packet.slice(1)));
+        };
+        connected.onclose=()=>{
+            if(socket===connected)socket=null;
+            for(const request of requests.values())if(request.socket===connected)request.finish();
+        };
+    }catch{socket=null}
+}
+async function streamData(type,after=0){
+    if(socket?.readyState===WebSocket.OPEN&&!requests.has(type)){
+        const current=socket;
+        const result=await new Promise(resolve=>{
+            const packet=new Uint8Array(type===1?1:5);
+            packet[0]=type;
+            if(type===2)new DataView(packet.buffer).setUint32(1,after,true);
+            const timeout=setTimeout(()=>{finish();current.close()},1200);
+            function finish(reply){clearTimeout(timeout);requests.delete(type);resolve(reply)}
+            requests.set(type,{socket:current,finish});
+            try{current.send(packet)}catch{finish()}
+        });
+        if(result)return result;
+    }
+    return api(type===1?'/snapshot':'/pcm?after='+after);
+}
+function displayControls(data){
+    const active=document.activeElement;
+    if(active!==$('web-mode')&&active!==$('web-bw')){
+        $('web-mode').value=data.mode;
+        $('web-bw').value=data.bandwidth;
+    }
+    $('decoder-status').textContent=data.decoder?decoders[data.decoder]+' · '+(data.voice_samples/48000).toFixed(1)+' s voice PCM':'';
+}
+$('receive-settings').onsubmit=async event=>{
+    event.preventDefault();
+    if(!tuningAllowed)return;
+    try{
+        const reply=await api('/controls',{method:'POST',body:$('web-mode').value+','+$('web-bw').value});
+        if(reply.ok){displayControls(await reply.json());$('tune-status').textContent='Receiver settings applied.'}
+        else $('tune-status').textContent=await reply.text();
+    }catch{$('tune-status').textContent='Could not apply settings.'}
+};
+function view(id){for(const part of ['sign','setup','radio'])$(part).hidden=part!==id}
+function msg(t){$('message').textContent=t}
+function api(path, options={}){if(token)options.headers={Authorization:'Bearer '+token};return fetch(path,options)}
+function reset(){socket?.close();socket=null;token='';clearTimeout(timer);audioOn=false;stream++;$('audio').textContent='Start audio';view('sign')}
+$('login').onsubmit=async e=>{e.preventDefault();try{const r=await api('/login',{method:'POST',body:$('user').value+'\n'+$('pw').value});$('pw').value='';
+if(!r.ok){msg(await r.text());return}const j=await r.json();token=j.token;msg('');view(j.change?'setup':'radio');if(!j.change){openStream(j.stream);refresh()}}catch{msg('Could not contact KSDR')}};
+$('change').onsubmit=async e=>{e.preventDefault();try{const r=await api('/password',{method:'POST',body:$('next').value});$('next').value='';if(r.ok)reset();msg(await r.text())}catch{msg('Could not save password')}};
+$('tune').onsubmit=async e=>{
+    e.preventDefault();
+    if(!tuningAllowed || tunePending)return;
+    const value=$('mhz').value.trim();
+    const hz=Math.round(Number(value)*1e6);
+    const status=$('tune-status');
+    if(!/^\d{1,4}(?:\.\d{1,6})?$/.test(value)||hz<500000||hz>1766000000){
+        status.textContent='Enter a frequency from 0.500000 to 1766.000000 MHz.';
+        return;
+    }
+    tunePending=true;
+    $('tune-submit').disabled=true;
+    try{
+        const r=await api('/tune',{method:'POST',body:String(hz)});
+        if(r.status===401){reset();msg('Session ended. Sign in again.');return;}
+        status.textContent=await r.text();
+        if(r.ok){$('mhz').value='';$('mhz').blur();}
+    }catch{status.textContent='Could not send the tuning request.';}
+    finally{tunePending=false;$('tune-submit').disabled=!tuningAllowed;}
+};
+function plot(values){const a=$('fft'),b=$('fall'),g=a.getContext('2d'),w=b.getContext('2d');g.fillStyle='#0d1623';g.fillRect(0,0,a.width,a.height);
+g.strokeStyle='#26364a';g.beginPath();for(let i=1;i<5;i++){g.moveTo(0,i*34);g.lineTo(a.width,i*34);g.moveTo(i*a.width/5,0);g.lineTo(i*a.width/5,a.height)}g.stroke();
+if(!values.length){w.clearRect(0,0,b.width,b.height);return}
+w.drawImage(b,0,0,b.width,b.height-1,0,1,b.width,b.height-1);
+g.beginPath();g.strokeStyle='#00c8ff';values.forEach((v,i)=>{const p=Math.max(0,Math.min(1,(v+105)/90)),x=i*a.width/(values.length-1),y=(1-p)*(a.height-2)+1;
+if(i)g.lineTo(x,y);else g.moveTo(x,y);w.fillStyle='hsl('+(240-220*p)+',90%,'+(9+51*p)+'%)';w.fillRect(i*b.width/values.length,0,Math.ceil(b.width/values.length),1)});g.stroke()}
+async function refresh(){if(!token)return;try{const r=await streamData(1);if(r.status===401){reset();msg('Session ended. Sign in again.');return}
+if(!r.ok)throw Error();const buffer=await r.arrayBuffer(),h=new DataView(buffer),state=h.getUint32(8,true),seq=h.getUint32(12,true),n=h.getUint32(16,true);
+const allowed=h.getUint32(28,true)!==0, requested=h.getUint32(0,true), applied=h.getUint32(32,true);
+if(allowed!==tuningAllowed)$('tune-status').textContent=allowed?'Web tuning enabled.':'Enable web tuning on the touchscreen to tune from here.';
+tuningAllowed=allowed;$('web-mode').disabled=$('web-bw').disabled=$('web-apply').disabled=!allowed;$('mhz').disabled=!allowed;$('tune-submit').disabled=!allowed||tunePending;
+$('mhz').placeholder=(requested/1e6).toFixed(6);
+$('frequency').textContent=(h.getUint32(0,true)/1e6).toFixed(6)+' MHz';$('state').textContent=(state===5?'RTL-TCP EXCLUSIVE':state===4?'SD REPLAY':state===3?'RX STOPPED':state===2?'SIMULATION':state===1?(applied===requested?'LIVE RF':'TUNING'):'USB WAIT')+' · '+(modes[h.getUint32(4,true)]||'');
+const center=h.getUint32(20,true),range=h.getUint32(24,true)/2;$('span').textContent=n?((center-range)/1e6).toFixed(3)+' – '+((center+range)/1e6).toFixed(3)+' MHz':'Waiting for I/Q';
+if(!n||seq!==lastFrame){plot(new Int8Array(buffer,36,n));lastFrame=seq}msg('');
+if(Date.now()>controlsAt){controlsAt=Date.now()+1000;api('/controls').then(async reply=>{if(reply.ok)displayControls(await reply.json())}).catch(()=>{})}}catch{msg('Receiver connection interrupted')}
+if(token)timer=setTimeout(refresh,130)}
+$('audio').onclick=async()=>{if(audioOn){audioOn=false;stream++;$('audio').textContent='Start audio';await sound.suspend();return}
+try{sound??=new (window.AudioContext||window.webkitAudioContext)();await sound.resume();clock=0;sample=0;audioOn=true;$('audio').textContent='Stop audio';play(++stream)}catch{msg('Audio could not start')}};
+async function play(id){if(!audioOn||id!==stream||!token)return;try{const r=await streamData(2,sample);if(!r.ok)throw Error();const buffer=await r.arrayBuffer();if(id!==stream)return;
+sample=new DataView(buffer).getUint32(0,true);const raw=new Int16Array(buffer,4);
+if(raw.length){const ab=sound.createBuffer(1,raw.length,48000),out=ab.getChannelData(0);for(let i=0;i<raw.length;i++)out[i]=raw[i]/32768;
+const src=sound.createBufferSource();src.buffer=ab;src.connect(sound.destination);if(clock<sound.currentTime||clock>sound.currentTime+0.14)clock=sound.currentTime+.045;src.start(clock);clock+=ab.duration}}
+catch{}if(audioOn&&id===stream)setTimeout(()=>play(id),12)}
+</script>
+</html>
