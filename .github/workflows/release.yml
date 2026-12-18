@@ -2,18 +2,21 @@ name: Publish KSDR 0.5.9-voice
 on:
   push:
     tags: ['v0.5.9-voice']
+    branches: ['main']
+    paths: ['.github/workflows/release.yml']
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   release:
-    if: github.repository == 'lim3soft/KSDR' && github.ref == 'refs/tags/v0.5.9-voice'
+    if: github.repository == 'lim3soft/KSDR' && (github.ref == 'refs/heads/main' || github.ref == 'refs/tags/v0.5.9-voice')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
+          ref: refs/tags/v0.5.9-voice
           persist-credentials: false
       - name: Verify release files
         working-directory: release/0.5.9-voice
@@ -26,6 +29,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          if gh release view v0.5.9-voice >/dev/null 2>&1; then exit 0; fi
           gh release create v0.5.9-voice --verify-tag --title 'KSDR 0.5.9-voice' \
             --notes-file RELEASE.md --latest ksdr.bin KSDR-0.5.9-voice-standalone.zip \
             SHA256SUMS BUILD.md test.log MBELIB-COPYRIGHT.txt MBELIB-NOTICE.md
